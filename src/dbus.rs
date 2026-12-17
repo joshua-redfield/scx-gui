@@ -1,0 +1,184 @@
+use crate::kernel::read_kernel_status;
+use crate::state::{AppSnapshot, BackendCmd, SchedMode};
+use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
+use zbus::{Connection, Result, proxy};
+
+#[proxy(
+    interface = "org.scx.Loader",
+    default_service = "org.scx.Loader",
+    default_path = "/org/scx/Loader"
+)]
+pub trait ScxLoader {
+    async fn start_scheduler(&self, scx_name: &str, sched_mode: u32) -> Result<()>;
+    async fn start_scheduler_with_args(&self, scx_name: &str, scx_args: &[String]) -> Result<()>;
+    async fn switch_scheduler(&self, scx_name: &str, sched_mode: u32) -> Result<()>;
+    async fn switch_scheduler_with_args(&self, scx_name: &str, scx_args: &[String]) -> Result<()>;
+    async fn stop_scheduler(&self) -> Result<()>;
+
+    async fn scheduler_modes(&self, scx_name: &str) -> Result<Vec<u32>>;
+    async fn scheduler_mode_args(&self, scx_name: &str) -> Result<Vec<(u32, Vec<String>)>>;
+
+    #[zbus(property)]
+    fn current_scheduler(&self) -> Result<String>;
+
+    #[zbus(property)]
+    fn scheduler_mode(&self) -> Result<u32>;
+
+    #[zbus(property)]
+    fn supported_schedulers(&self) -> Result<Vec<String>>;
+}
+
+/// One system-bus connection shared by every D-Bus call, instead of a new
+/// connection (socket + auth handshake) per call.
+static BUS: AsyncMutex<Option<Connection>> = AsyncMutex::const_new(None);
+
+async fn system_bus() -> Result<Connection> {
+    let mut guard = BUS.lock().await;
+    if let Some(conn) = guard.as_ref() {
+        return Ok(conn.clone());
+    }
+    let conn = Connection::system().await?;
+    *guard = Some(conn.clone());
+    Ok(conn)
+}
+
+/// Forget the cached connection so the next call reconnects.
+async fn reset_bus() {
+    *BUS.lock().await = None;
+}
+
+/// Watches `org.scx.Loader` for property changes and sends `msg` through
+/// `output` (once per burst of changes) so the caller can refresh its state.
+/// Reconnects on its own if the bus or the service goes away, and returns only
+/// when `output` is closed.
+pub async fn run_listener<M, S>(mut output: S, msg: M)
+where
+    M: Clone,
+    S: Sink<M> + Unpin,
+{
+    loop {
+        // `Ok(false)` means the receiving side is gone: stop for good.
+        if let Ok(false) = listen_once(&mut output, &msg).await {
+            return;
+        }
+        // Bus unavailable or the property streams ended: reconnect and retry.
+        reset_bus().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn listen_once<M, S>(output: &mut S, msg: &M) -> Result<bool>
+where
+    M: Clone,
+    S: Sink<M> + Unpin,
+{
+    let conn = system_bus().await?;
+    let proxy = ScxLoaderProxy::new(&conn).await?;
+    let mut sched_stream = proxy.receive_current_scheduler_changed().await;
+    let mut mode_stream = proxy.receive_scheduler_mode_changed().await;
+
+    loop {
+        tokio::select! {
+            ev = sched_stream.next() => if ev.is_none() { return Ok(true); },
+            ev = mode_stream.next() => if ev.is_none() { return Ok(true); },
+        }
+
+        // A scheduler switch emits both signals back to back. Wait briefly and
+        // drain whatever piled up so it results in a single refresh.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while sched_stream.next().now_or_never().flatten().is_some() {}
+        while mode_stream.next().now_or_never().flatten().is_some() {}
+
+        if output.send(msg.clone()).await.is_err() {
+            return Ok(false);
+        }
+    }
+}
+
+pub async fn execute_cmd(cmd: BackendCmd) -> std::result::Result<(), String> {
+    run_cmd(cmd).await.map_err(|e| e.to_string())
+}
+
+async fn run_cmd(cmd: BackendCmd) -> Result<()> {
+    let conn = system_bus().await?;
+    let proxy = ScxLoaderProxy::new(&conn).await?;
+
+    match cmd {
+        BackendCmd::Start { scheduler, mode } => {
+            proxy.start_scheduler(&scheduler, mode as u32).await
+        }
+        BackendCmd::StartWithArgs { scheduler, args } => {
+            proxy.start_scheduler_with_args(&scheduler, &args).await
+        }
+        BackendCmd::Switch { scheduler, mode } => {
+            proxy.switch_scheduler(&scheduler, mode as u32).await
+        }
+        BackendCmd::SwitchWithArgs { scheduler, args } => {
+            proxy.switch_scheduler_with_args(&scheduler, &args).await
+        }
+        BackendCmd::Stop => proxy.stop_scheduler().await,
+    }
+}
+
+pub async fn fetch_snapshot(inspected_sched: Option<&str>) -> AppSnapshot {
+    let mut snap = AppSnapshot {
+        kernel_status: read_kernel_status(),
+        ..Default::default()
+    };
+
+    let Ok(conn) = system_bus().await else {
+        snap.error_banner = Some("System D-Bus connection failed".into());
+        return snap;
+    };
+
+    let Ok(proxy) = ScxLoaderProxy::new(&conn).await else {
+        snap.error_banner = Some("Failed to bind org.scx.Loader proxy".into());
+        return snap;
+    };
+
+    // The three property reads are independent, so issue them together.
+    match tokio::join!(
+        proxy.current_scheduler(),
+        proxy.scheduler_mode(),
+        proxy.supported_schedulers(),
+    ) {
+        (Ok(sched), Ok(mode), Ok(supported)) => {
+            snap.connected = true;
+            snap.current_scheduler = sched;
+            snap.current_mode = SchedMode::from_u32(mode);
+            snap.supported_schedulers = Arc::new(supported);
+        }
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            snap.connected = false;
+            snap.error_banner = Some(format!("scx_loader unavailable: {e}"));
+            return snap;
+        }
+    }
+
+    // Inspect the scheduler picked in the UI, else the one that is running.
+    let running_sched = snap.is_running().then(|| snap.current_scheduler.clone());
+    let target = inspected_sched
+        .filter(|s| !s.is_empty())
+        .or(running_sched.as_deref());
+
+    if let Some(target) = target {
+        let (modes, args) = tokio::join!(
+            proxy.scheduler_modes(target),
+            proxy.scheduler_mode_args(target),
+        );
+        if let Ok(modes) = modes {
+            snap.configured_modes = modes.into_iter().map(SchedMode::from_u32).collect();
+        }
+        if let Ok(args) = args {
+            snap.mode_args = args
+                .into_iter()
+                .map(|(m, a)| (SchedMode::from_u32(m), a))
+                .collect();
+        }
+    }
+
+    snap
+}

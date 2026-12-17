@@ -1,0 +1,11 @@
+[package]
+name = "scx-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures-util = "0.3"
+iced = { version = "0.14.0", features = ["tokio"] }
+ksni = "0.3.8"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+zbus = "5"

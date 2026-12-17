@@ -1,0 +1,480 @@
+mod dbus;
+mod kernel;
+mod state;
+mod tray;
+
+use dbus::{execute_cmd, fetch_snapshot};
+use futures_util::SinkExt;
+use iced::widget::{
+    button, checkbox, column, container, pick_list, radio, row, rule, text, text_input,
+};
+use iced::theme::Mode;
+use iced::{Element, Length, Subscription, Task, Theme, daemon, stream, window};
+use kernel::read_kernel_status;
+use ksni::TrayMethods;
+use state::{AppSnapshot, BackendCmd, SchedMode, TrayAction, status_text};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::mpsc as tokio_mpsc;
+use tray::ScxTray;
+
+static TRAY_RX: OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayAction>>>> = OnceLock::new();
+
+fn open_main_window() -> (window::Id, Task<Message>) {
+    let (id, task) = window::open(window::Settings {
+        size: iced::Size::new(560.0, 460.0),
+        min_size: Some(iced::Size::new(440.0, 360.0)),
+        ..Default::default()
+    });
+    (id, task.discard())
+}
+
+/// Loads a fresh snapshot, with modes/args for `inspected` (or the running scheduler).
+fn fetch_task(inspected: Option<String>) -> Task<Message> {
+    Task::perform(
+        async move { fetch_snapshot(inspected.as_deref()).await },
+        Message::SnapshotReceived,
+    )
+}
+
+fn status_line(label: &str, value: impl std::fmt::Display) -> Element<'static, Message> {
+    text(format!("{label}: {value}")).into()
+}
+
+pub fn main() -> iced::Result {
+    daemon(ScxApp::new, ScxApp::update, ScxApp::view)
+        .title(ScxApp::title)
+        .subscription(ScxApp::subscription)
+        .theme(ScxApp::theme)
+        .run()
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    TrayReady(bool),
+    WindowClosed(window::Id),
+    ToggleWindow,
+    Quit,
+    SnapshotReceived(AppSnapshot),
+    SysfsTick,
+    SchedulerSelected(String),
+    ModeSelected(SchedMode),
+    ToggleCustomArgs(bool),
+    CustomArgsChanged(String),
+    ToggleMinimizeToTray(bool),
+    StartClicked,
+    SwitchClicked,
+    StopClicked,
+    RefreshClicked,
+    RefreshRequested,
+    TrayCmd(BackendCmd),
+    ActionDone(Result<(), String>),
+    SystemThemeChanged(Mode),
+}
+
+struct ScxApp {
+    main_window: Option<window::Id>,
+    snapshot: AppSnapshot,
+    selected_scheduler: String,
+    selected_mode: SchedMode,
+    use_custom_args: bool,
+    custom_args_input: String,
+    minimize_to_tray: bool,
+    tray_handle: Arc<Mutex<Option<ksni::Handle<ScxTray>>>>,
+    system_mode: Mode,
+    action_error: Option<String>,
+    tray_ok: bool,
+}
+
+impl ScxApp {
+    fn new() -> (Self, Task<Message>) {
+        let (tray_tx, tray_rx) = tokio_mpsc::unbounded_channel::<TrayAction>();
+        let _ = TRAY_RX.set(Mutex::new(Some(tray_rx)));
+
+        let tray_handle = Arc::new(Mutex::new(None));
+
+        let (main_id, open_task) = open_main_window();
+
+        let handle_slot = Arc::clone(&tray_handle);
+        let init_tray = Task::perform(
+            async move {
+                let Ok(handle) = ScxTray::new(tray_tx).spawn().await else {
+                    return false;
+                };
+                match handle_slot.lock() {
+                    Ok(mut guard) => {
+                        *guard = Some(handle);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            },
+            Message::TrayReady,
+        );
+
+        let init_snap = fetch_task(None);
+
+        let app = Self {
+            main_window: Some(main_id),
+            snapshot: AppSnapshot {
+                kernel_status: read_kernel_status(),
+                ..Default::default()
+            },
+            selected_scheduler: String::new(),
+            selected_mode: SchedMode::Auto,
+            use_custom_args: false,
+            custom_args_input: String::new(),
+            minimize_to_tray: true,
+            tray_handle,
+            system_mode: Mode::None,
+            action_error: None,
+            tray_ok: true,
+        };
+
+        (
+            app,
+            Task::batch([
+                open_task,
+                init_tray,
+                init_snap,
+                iced::system::theme().map(Message::SystemThemeChanged),
+            ]),
+        )
+    }
+
+    fn theme(&self, _id: window::Id) -> Theme {
+        match self.system_mode {
+            Mode::Dark => Theme::Dark,
+            _ => Theme::Light,
+        }
+    }
+
+    fn title(&self, _id: window::Id) -> String {
+        format!(
+            "scx-gui — {}",
+            status_text(&self.snapshot.current_scheduler, self.snapshot.current_mode)
+        )
+    }
+
+    fn parse_args(&self) -> Vec<String> {
+        self.custom_args_input
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// Start or switch to the selected scheduler, with custom args if enabled.
+    fn launch_cmd(&self) -> BackendCmd {
+        let running = self.snapshot.is_running();
+        let scheduler = self.selected_scheduler.clone();
+        if self.use_custom_args {
+            BackendCmd::launch_with_args(running, scheduler, self.parse_args())
+        } else {
+            BackendCmd::launch(running, scheduler, self.selected_mode)
+        }
+    }
+
+    fn inspected_scheduler(&self) -> Option<String> {
+        (!self.selected_scheduler.is_empty()).then(|| self.selected_scheduler.clone())
+    }
+
+    fn sync_tray(&self, snap: &AppSnapshot) {
+        let handle_opt = self.tray_handle.lock().ok().and_then(|g| g.clone());
+        if let Some(handle) = handle_opt {
+            let sched = snap.current_scheduler.clone();
+            let mode = snap.current_mode;
+            let supported = Arc::clone(&snap.supported_schedulers);
+            tokio::spawn(async move {
+                handle
+                    .update(|t| {
+                        t.current_scheduler.clone_from(&sched);
+                        t.current_mode = mode;
+                        t.supported_schedulers = (*supported).clone();
+                    })
+                    .await;
+            });
+        }
+    }
+
+    fn run_backend_cmd(&self, cmd: BackendCmd) -> Task<Message> {
+        let inspected = self.inspected_scheduler();
+
+        Task::perform(
+            async move { execute_cmd(cmd).await },
+            Message::ActionDone,
+        )
+        .chain(fetch_task(inspected))
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TrayReady(ok) => {
+                self.tray_ok = ok;
+                // The first snapshot may have arrived before the tray existed.
+                self.sync_tray(&self.snapshot);
+                Task::none()
+            }
+            Message::WindowClosed(id) => {
+                if self.main_window == Some(id) {
+                    self.main_window = None;
+                }
+                if (!self.minimize_to_tray || !self.tray_ok) && self.main_window.is_none() {
+                    iced::exit()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleWindow => {
+                if let Some(id) = self.main_window {
+                    self.main_window = None;
+                    window::close(id)
+                } else {
+                    let (id, open_task) = open_main_window();
+                    // Record the id right away so a rapid second toggle sees the
+                    // window as open instead of opening another one.
+                    self.main_window = Some(id);
+                    // The poll was paused while hidden; show current values at once.
+                    self.snapshot.kernel_status = read_kernel_status();
+                    open_task
+                }
+            }
+            Message::Quit => iced::exit(),
+            Message::SnapshotReceived(snap) => {
+                let mut refetch: Option<String> = None;
+                if self.selected_scheduler.is_empty() {
+                    if snap.is_running() {
+                        self.selected_scheduler
+                            .clone_from(&snap.current_scheduler);
+                    } else if let Some(first) = snap.supported_schedulers.first() {
+                        self.selected_scheduler.clone_from(first);
+                    }
+                    self.selected_mode = snap.current_mode;
+                } else if snap.connected
+                    && snap.is_running()
+                    && (snap.current_scheduler != self.snapshot.current_scheduler
+                        || snap.current_mode != self.snapshot.current_mode)
+                {
+                    // What is running changed (e.g. a switch made from the tray),
+                    // so make the picker follow it. A snapshot where nothing
+                    // changed leaves the user's own selection alone.
+                    self.selected_mode = snap.current_mode;
+                    if snap.current_scheduler != self.selected_scheduler {
+                        self.selected_scheduler
+                            .clone_from(&snap.current_scheduler);
+                        refetch = Some(self.selected_scheduler.clone());
+                    }
+                }
+
+                self.sync_tray(&snap);
+                self.snapshot = snap;
+                match refetch {
+                    // The modes and args in this snapshot belong to the old
+                    // selection, so load them for the new one.
+                    Some(sched) => fetch_task(Some(sched)),
+                    None => Task::none(),
+                }
+            }
+            Message::SysfsTick => {
+                self.snapshot.kernel_status = read_kernel_status();
+                Task::none()
+            }
+            Message::SchedulerSelected(sched) => {
+                self.selected_scheduler.clone_from(&sched);
+                fetch_task(Some(sched))
+            }
+            Message::ModeSelected(mode) => {
+                self.selected_mode = mode;
+                Task::none()
+            }
+            Message::ToggleCustomArgs(enabled) => {
+                self.use_custom_args = enabled;
+                Task::none()
+            }
+            Message::CustomArgsChanged(val) => {
+                self.custom_args_input = val;
+                Task::none()
+            }
+            Message::ToggleMinimizeToTray(val) => {
+                self.minimize_to_tray = val;
+                Task::none()
+            }
+            Message::StartClicked | Message::SwitchClicked => {
+                self.run_backend_cmd(self.launch_cmd())
+            }
+            Message::StopClicked => self.run_backend_cmd(BackendCmd::Stop),
+            Message::TrayCmd(cmd) => self.run_backend_cmd(cmd),
+            Message::RefreshClicked | Message::RefreshRequested => {
+                fetch_task(self.inspected_scheduler())
+            }
+            Message::ActionDone(res) => {
+                self.action_error = res.err();
+                Task::none()
+            }
+            Message::SystemThemeChanged(mode) => {
+                // iced reports Mode::None when a freshly opened window has no theme.
+                // That isn't a real preference change, so keep the last known mode.
+                if mode != Mode::None {
+                    self.system_mode = mode;
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn view(&self, _id: window::Id) -> Element<'_, Message> {
+        let conn_label = if self.snapshot.connected {
+            text("● org.scx.Loader Connected")
+        } else {
+            text("● D-Bus Disconnected")
+        };
+
+        let header = row![
+            text("sched_ext Manager").size(20),
+            iced::widget::Space::new().width(Length::Fill),
+            conn_label,
+            button("Refresh").on_press(Message::RefreshClicked),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+
+        let status_card = container(
+            column![
+                text("Live Status").size(15),
+                status_line("Loader Scheduler", &self.snapshot.current_scheduler),
+                status_line("Loader Mode", self.snapshot.current_mode.label()),
+                status_line("Kernel State", &self.snapshot.kernel_status.state),
+                status_line("Kernel Root Ops", &self.snapshot.kernel_status.root_ops),
+                status_line("Switch All", self.snapshot.kernel_status.switch_all),
+            ]
+            .spacing(4),
+        )
+        .padding(12)
+        .width(Length::Fill);
+
+        let has_selection = !self.selected_scheduler.is_empty();
+        let selected_option = has_selection.then_some(&self.selected_scheduler);
+
+        let sched_picker = pick_list(
+            self.snapshot.supported_schedulers.as_slice(),
+            selected_option,
+            Message::SchedulerSelected,
+        )
+        .placeholder("Select scheduler...");
+
+        let mode_row = SchedMode::ALL.iter().fold(row![].spacing(10), |acc, &mode| {
+            let configured = self.snapshot.configured_modes.contains(&mode);
+            let label = if configured {
+                format!("{} *", mode.label())
+            } else {
+                mode.label().to_string()
+            };
+            acc.push(radio(label, mode, Some(self.selected_mode), Message::ModeSelected))
+        });
+
+        let args_or_mode: Element<'_, Message> = if self.use_custom_args {
+            text_input("e.g. -k -c 0", &self.custom_args_input)
+                .on_input(Message::CustomArgsChanged)
+                .into()
+        } else {
+            mode_row.into()
+        };
+
+        let is_running = self.snapshot.is_running();
+
+        let actions = row![
+            button("Start")
+                .on_press_maybe((has_selection && !is_running).then_some(Message::StartClicked)),
+            button("Switch / Apply")
+                .on_press_maybe((has_selection && is_running).then_some(Message::SwitchClicked)),
+            button("Stop").on_press_maybe(is_running.then_some(Message::StopClicked)),
+        ]
+        .spacing(8);
+
+        let mut control_col = column![
+            text("Scheduler Control").size(15),
+            row![text("Scheduler:"), sched_picker]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            checkbox(self.use_custom_args)
+                .label("Pass custom CLI arguments instead of profile mode")
+                .on_toggle(Message::ToggleCustomArgs),
+            args_or_mode,
+            actions,
+        ]
+        .spacing(8);
+
+        if !self.snapshot.mode_args.is_empty() {
+            control_col = control_col.push(text("Resolved Mode Arguments:").size(13));
+            for (mode, args) in &self.snapshot.mode_args {
+                let args_str = if args.is_empty() {
+                    "(default)".to_string()
+                } else {
+                    args.join(" ")
+                };
+                control_col = control_col.push(text(format!("  {}: {}", mode.label(), args_str)));
+            }
+        }
+
+        let control_card = container(control_col).padding(12).width(Length::Fill);
+
+        let mut body = column![header, rule::horizontal(1), status_card, control_card]
+            .spacing(12)
+            .padding(16);
+
+        if let Some(err) = self.action_error.as_ref().or(self.snapshot.error_banner.as_ref()) {
+            body = body.push(
+                container(text(format!("Error: {err}")))
+                    .padding(10)
+                    .width(Length::Fill),
+            );
+        }
+
+        body = body.push(iced::widget::Space::new().height(Length::Fill));
+        body = body.push(
+            checkbox(self.minimize_to_tray)
+                .label("Keep running in system tray when window is closed")
+                .on_toggle(Message::ToggleMinimizeToTray),
+        );
+
+        body.into()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        // The kernel status is only shown in the window, so only poll while it is open.
+        let sysfs_sub = if self.main_window.is_some() {
+            iced::time::every(Duration::from_secs(1)).map(|_| Message::SysfsTick)
+        } else {
+            Subscription::none()
+        };
+        let window_sub = window::close_events().map(Message::WindowClosed);
+        let dbus_sub = Subscription::run(|| {
+            stream::channel(16, |output| dbus::run_listener(output, Message::RefreshRequested))
+        });
+        let tray_sub = Subscription::run(|| stream::channel(16, run_tray_listener));
+
+        let theme_sub = iced::system::theme_changes().map(Message::SystemThemeChanged);
+
+        Subscription::batch([sysfs_sub, window_sub, dbus_sub, tray_sub, theme_sub])
+    }
+}
+
+async fn run_tray_listener(mut output: iced::futures::channel::mpsc::Sender<Message>) {
+    let Some(lock) = TRAY_RX.get() else {
+        return;
+    };
+    let maybe_rx = lock.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut rx) = maybe_rx {
+        while let Some(action) = rx.recv().await {
+            // D-Bus work is handed to `update()` so this loop never blocks on it
+            // and refreshes respect the scheduler currently selected in the UI.
+            let msg = match action {
+                TrayAction::ToggleWindow => Message::ToggleWindow,
+                TrayAction::Quit => Message::Quit,
+                TrayAction::Cmd(cmd) => Message::TrayCmd(cmd),
+            };
+            if output.send(msg).await.is_err() {
+                break;
+            }
+        }
+    }
+}

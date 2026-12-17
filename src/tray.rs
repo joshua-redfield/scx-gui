@@ -1,0 +1,225 @@
+use crate::state::{
+    APP_NAME, BackendCmd, NO_SCHEDULER, SchedMode, TrayAction, is_scheduler_running, status_text,
+};
+use ksni::Icon;
+use ksni::menu::*;
+use tokio::sync::mpsc::UnboundedSender;
+
+pub struct ScxTray {
+    pub current_scheduler: String,
+    pub current_mode: SchedMode,
+    pub supported_schedulers: Vec<String>,
+    action_tx: UnboundedSender<TrayAction>,
+}
+
+impl std::fmt::Debug for ScxTray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScxTray")
+            .field("current_scheduler", &self.current_scheduler)
+            .field("current_mode", &self.current_mode)
+            .finish()
+    }
+}
+
+impl ScxTray {
+    pub fn new(action_tx: UnboundedSender<TrayAction>) -> Self {
+        Self {
+            current_scheduler: NO_SCHEDULER.into(),
+            current_mode: SchedMode::Auto,
+            supported_schedulers: Vec::new(),
+            action_tx,
+        }
+    }
+
+    fn has_active_scheduler(&self) -> bool {
+        is_scheduler_running(&self.current_scheduler)
+    }
+
+    fn send(&self, action: TrayAction) {
+        let _ = self.action_tx.send(action);
+    }
+
+    /// Builds a 24x24 ARGB32 icon (network byte order: [A, R, G, B] per pixel).
+    fn build_icon_pixmap(&self) -> Vec<Icon> {
+        const SIZE: i32 = 24;
+        let active = self.has_active_scheduler();
+
+        // Accent color: emerald green when active, slate blue when idle/unknown
+        let (accent_r, accent_g, accent_b) = if active {
+            (72_u8, 204_u8, 128_u8)
+        } else {
+            (130_u8, 155_u8, 195_u8)
+        };
+        let (body_r, body_g, body_b) = (32_u8, 37_u8, 46_u8);
+        let (pin_r, pin_g, pin_b) = (195_u8, 206_u8, 224_u8);
+
+        let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let is_pin = (x == 6 || x == 11 || x == 16) && (y == 1 || y == 2 || y == 21 || y == 22)
+                    || (y == 6 || y == 11 || y == 16) && (x == 1 || x == 2 || x == 21 || x == 22);
+
+                let in_chip = (4..=19).contains(&x) && (4..=19).contains(&y);
+                let in_core = (8..=15).contains(&x) && (8..=15).contains(&y);
+
+                let (a, r, g, b) = if is_pin {
+                    (255, pin_r, pin_g, pin_b)
+                } else if in_core {
+                    (255, accent_r, accent_g, accent_b)
+                } else if in_chip {
+                    (255, body_r, body_g, body_b)
+                } else {
+                    (0, 0, 0, 0)
+                };
+
+                // StatusNotifierItem expects ARGB32 in network byte order
+                data.push(a);
+                data.push(r);
+                data.push(g);
+                data.push(b);
+            }
+        }
+
+        vec![Icon {
+            width: SIZE,
+            height: SIZE,
+            data,
+        }]
+    }
+}
+
+impl ksni::Tray for ScxTray {
+    fn id(&self) -> String {
+        "org.scx.Gui".into()
+    }
+
+    fn icon_name(&self) -> String {
+        if self.has_active_scheduler() {
+            "preferences-system-performance".into()
+        } else {
+            "cpu".into()
+        }
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        self.build_icon_pixmap()
+    }
+
+    fn title(&self) -> String {
+        // Just the app name: the live status goes in `tool_tip()`, and hosts
+        // show both, so repeating it here would duplicate it.
+        APP_NAME.into()
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        // Hosts that show a tooltip read this property (and ksni announces
+        // changes to it); relying on the title fallback can leave it stale.
+        ksni::ToolTip {
+            title: APP_NAME.into(),
+            description: status_text(&self.current_scheduler, self.current_mode),
+            ..Default::default()
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.send(TrayAction::ToggleWindow);
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let active_sched = self.current_scheduler.clone();
+        let has_active = self.has_active_scheduler();
+
+        let mode_items: Vec<MenuItem<Self>> = SchedMode::ALL
+            .iter()
+            .map(|&mode| {
+                let sched_clone = active_sched.clone();
+                CheckmarkItem {
+                    label: mode.label().into(),
+                    checked: has_active && self.current_mode == mode,
+                    enabled: has_active,
+                    activate: Box::new(move |this: &mut Self| {
+                        this.send(TrayAction::Cmd(BackendCmd::Switch {
+                            scheduler: sched_clone.clone(),
+                            mode,
+                        }));
+                    }),
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect();
+
+        let sched_items: Vec<MenuItem<Self>> = self
+            .supported_schedulers
+            .iter()
+            .map(|sched| {
+                let sched_name = sched.clone();
+                let is_running = self.current_scheduler == sched_name;
+                CheckmarkItem {
+                    label: sched_name.clone(),
+                    checked: is_running,
+                    activate: Box::new(move |this: &mut Self| {
+                        let cmd = BackendCmd::launch(
+                            this.has_active_scheduler(),
+                            sched_name.clone(),
+                            this.current_mode,
+                        );
+                        this.send(TrayAction::Cmd(cmd));
+                    }),
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect();
+
+        vec![
+            StandardItem {
+                label: format!("Active: {}", self.current_scheduler),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            SubMenu {
+                label: "Schedulers".into(),
+                submenu: sched_items,
+                ..Default::default()
+            }
+            .into(),
+            SubMenu {
+                label: "Mode".into(),
+                submenu: mode_items,
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Stop Scheduler".into(),
+                enabled: has_active,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayAction::Cmd(BackendCmd::Stop));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Show / Hide Window".into(),
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayAction::ToggleWindow);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Quit".into(),
+                icon_name: "application-exit".into(),
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayAction::Quit);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
