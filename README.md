@@ -25,7 +25,7 @@ Built with Rust, [iced](https://iced.rs), [zbus](https://github.com/z-galaxy/zbu
 ## Building and running
 
 ```sh
-git clone <repository-url>
+git clone https://github.com/joshua-redfield/scx-gui
 cd scx-gui
 cargo run --release
 ```
