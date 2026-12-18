@@ -14,7 +14,7 @@ use iced::{Element, Length, Subscription, Task, Theme, daemon, stream, window};
 use kernel::read_kernel_status;
 use ksni::TrayMethods;
 use settings::Settings;
-use state::{AppSnapshot, BackendCmd, SchedMode, TrayAction, status_text};
+use state::{AppSnapshot, BackendCmd, SchedMode, TrayAction, UiMode, status_text};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -79,6 +79,9 @@ enum Message {
     ToggleCustomArgs(bool),
     CustomArgsChanged(String),
     ToggleMinimizeToTray(bool),
+    OpenSettings,
+    CloseSettings,
+    UiModeSelected(UiMode),
     StartClicked,
     SwitchClicked,
     StopClicked,
@@ -89,6 +92,13 @@ enum Message {
     SystemThemeChanged(Mode),
 }
 
+/// Which page the window is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Main,
+    Settings,
+}
+
 struct ScxApp {
     main_window: Option<window::Id>,
     snapshot: AppSnapshot,
@@ -97,6 +107,8 @@ struct ScxApp {
     use_custom_args: bool,
     custom_args_input: String,
     minimize_to_tray: bool,
+    ui_mode: UiMode,
+    page: Page,
     tray_handle: Arc<Mutex<Option<ksni::Handle<ScxTray>>>>,
     system_mode: Mode,
     action_error: Option<String>,
@@ -146,6 +158,8 @@ impl ScxApp {
             use_custom_args: settings.use_custom_args,
             custom_args_input: settings.custom_args,
             minimize_to_tray: settings.minimize_to_tray,
+            ui_mode: settings.ui_mode,
+            page: Page::Main,
             tray_handle,
             system_mode: Mode::None,
             action_error: None,
@@ -207,6 +221,7 @@ impl ScxApp {
     fn save_settings(&self) {
         Settings {
             minimize_to_tray: self.minimize_to_tray,
+            ui_mode: self.ui_mode,
             scheduler: self.selected_scheduler.clone(),
             mode: self.selected_mode,
             use_custom_args: self.use_custom_args,
@@ -221,6 +236,7 @@ impl ScxApp {
         // Record the id right away so a rapid second request sees the
         // window as open instead of opening another one.
         self.main_window = Some(id);
+        self.page = Page::Main;
         // The poll was paused while hidden; show current values at once.
         self.snapshot.kernel_status = read_kernel_status();
         open_task
@@ -359,6 +375,19 @@ impl ScxApp {
                 self.save_settings();
                 Task::none()
             }
+            Message::OpenSettings => {
+                self.page = Page::Settings;
+                Task::none()
+            }
+            Message::CloseSettings => {
+                self.page = Page::Main;
+                Task::none()
+            }
+            Message::UiModeSelected(mode) => {
+                self.ui_mode = mode;
+                self.save_settings();
+                Task::none()
+            }
             Message::ToggleMinimizeToTray(val) => {
                 self.minimize_to_tray = val;
                 self.save_settings();
@@ -387,8 +416,16 @@ impl ScxApp {
         }
     }
 
-    /// Builds the window layout.
+    /// Builds the window layout for the current page.
     fn view(&self, _id: window::Id) -> Element<'_, Message> {
+        match self.page {
+            Page::Main => self.main_view(),
+            Page::Settings => self.settings_view(),
+        }
+    }
+
+    /// The main page: status, scheduler controls and actions.
+    fn main_view(&self) -> Element<'_, Message> {
         let conn_label = if self.snapshot.connected {
             text("● org.scx.Loader Connected")
         } else {
@@ -400,6 +437,7 @@ impl ScxApp {
             iced::widget::Space::new().width(Length::Fill),
             conn_label,
             button("Refresh").on_press(Message::RefreshClicked),
+            button("Settings").on_press(Message::OpenSettings),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
@@ -418,6 +456,7 @@ impl ScxApp {
         .padding(12)
         .width(Length::Fill);
 
+        let advanced = self.ui_mode == UiMode::Advanced;
         let has_selection = !self.selected_scheduler.is_empty();
         let selected_option = has_selection.then_some(&self.selected_scheduler);
 
@@ -451,7 +490,7 @@ impl ScxApp {
         let actions = row![
             button("Start")
                 .on_press_maybe((has_selection && !is_running).then_some(Message::StartClicked)),
-            button("Switch / Apply")
+            button("Apply")
                 .on_press_maybe((has_selection && is_running).then_some(Message::SwitchClicked)),
             button("Stop").on_press_maybe(is_running.then_some(Message::StopClicked)),
         ]
@@ -470,7 +509,7 @@ impl ScxApp {
         ]
         .spacing(8);
 
-        if !self.snapshot.mode_args.is_empty() {
+        if advanced && !self.snapshot.mode_args.is_empty() {
             control_col = control_col.push(text("Resolved Mode Arguments:").size(13));
             for (mode, args) in &self.snapshot.mode_args {
                 let args_str = if args.is_empty() {
@@ -484,9 +523,11 @@ impl ScxApp {
 
         let control_card = container(control_col).padding(12).width(Length::Fill);
 
-        let mut body = column![header, rule::horizontal(1), status_card, control_card]
-            .spacing(12)
-            .padding(16);
+        let mut body = column![header, rule::horizontal(1)].spacing(12).padding(16);
+        if advanced {
+            body = body.push(status_card);
+        }
+        body = body.push(control_card);
 
         if let Some(err) = self.action_error.as_ref().or(self.snapshot.error_banner.as_ref()) {
             body = body.push(
@@ -496,14 +537,34 @@ impl ScxApp {
             );
         }
 
-        body = body.push(iced::widget::Space::new().height(Length::Fill));
-        body = body.push(
+        body.into()
+    }
+
+    /// The settings page: interface mode and tray behavior.
+    fn settings_view(&self) -> Element<'_, Message> {
+        let header = row![
+            button("← Back").on_press(Message::CloseSettings),
+            text("Settings").size(20),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+
+        let ui_mode_picker = pick_list(UiMode::ALL, Some(self.ui_mode), Message::UiModeSelected);
+
+        column![
+            header,
+            rule::horizontal(1),
+            row![text("Interface mode:"), ui_mode_picker]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            text("Minimal hides the Live Status and Resolved Mode Arguments sections.").size(13),
             checkbox(self.minimize_to_tray)
                 .label("Keep running in system tray when window is closed")
                 .on_toggle(Message::ToggleMinimizeToTray),
-        );
-
-        body.into()
+        ]
+        .spacing(12)
+        .padding(16)
+        .into()
     }
 
     /// Collects the background event sources (timer, window, D-Bus, tray, theme).

@@ -1,11 +1,12 @@
 //! Settings remembered between runs, stored as a small `key=value` file.
 
-use crate::state::SchedMode;
+use crate::state::{SchedMode, UiMode};
 use std::{env, fs, path::PathBuf};
 
 /// The user's choices that persist across launches.
 pub struct Settings {
     pub minimize_to_tray: bool,
+    pub ui_mode: UiMode,
     pub scheduler: String,
     pub mode: SchedMode,
     pub use_custom_args: bool,
@@ -17,6 +18,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             minimize_to_tray: true,
+            ui_mode: UiMode::Advanced,
             scheduler: String::new(),
             mode: SchedMode::Auto,
             use_custom_args: false,
@@ -54,6 +56,7 @@ impl Settings {
                 "minimize_to_tray" => {
                     s.minimize_to_tray = value.parse().unwrap_or(s.minimize_to_tray);
                 }
+                "ui_mode" => s.ui_mode = UiMode::from_label(value).unwrap_or(s.ui_mode),
                 "scheduler" => s.scheduler = value.to_string(),
                 "mode" => {
                     s.mode = value.parse().map(SchedMode::from_u32).unwrap_or(s.mode);
@@ -77,8 +80,9 @@ impl Settings {
             let _ = fs::create_dir_all(dir);
         }
         let contents = format!(
-            "minimize_to_tray={}\nscheduler={}\nmode={}\nuse_custom_args={}\ncustom_args={}\n",
+            "minimize_to_tray={}\nui_mode={}\nscheduler={}\nmode={}\nuse_custom_args={}\ncustom_args={}\n",
             self.minimize_to_tray,
+            self.ui_mode.label(),
             self.scheduler,
             self.mode as u32,
             self.use_custom_args,

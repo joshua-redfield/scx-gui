@@ -16,6 +16,39 @@ pub fn status_text(scheduler: &str, mode: SchedMode) -> String {
     format!("{scheduler} ({})", mode.label())
 }
 
+/// How much detail the main window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiMode {
+    Minimal,
+    Advanced,
+}
+
+impl UiMode {
+    pub const ALL: [Self; 2] = [Self::Minimal, Self::Advanced];
+
+    /// Display name of the mode, also used as the saved value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::Advanced => "Advanced",
+        }
+    }
+
+    /// Finds the mode matching a saved label (case-insensitive).
+    pub fn from_label(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.label().eq_ignore_ascii_case(value))
+    }
+}
+
+impl std::fmt::Display for UiMode {
+    /// Displays the mode by its label.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SchedMode {
