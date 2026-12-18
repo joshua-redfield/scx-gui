@@ -4,7 +4,7 @@ mod settings;
 mod state;
 mod tray;
 
-use dbus::{execute_cmd, fetch_snapshot};
+use dbus::{Instance, claim_instance, execute_cmd, fetch_snapshot};
 use futures_util::SinkExt;
 use iced::widget::{
     button, checkbox, column, container, pick_list, radio, row, rule, text, text_input,
@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use tray::ScxTray;
 
+static SHOW_RX: OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<()>>>> = OnceLock::new();
 static TRAY_RX: OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayAction>>>> = OnceLock::new();
 
 /// Opens the main window and returns its id and open task.
@@ -47,6 +48,16 @@ fn status_line(label: &str, value: impl std::fmt::Display) -> Element<'static, M
 
 /// Starts the iced daemon.
 pub fn main() -> iced::Result {
+    // Only one copy runs: a second launch asks the first to show its window, then exits.
+    let (show_tx, show_rx) = tokio_mpsc::unbounded_channel::<()>();
+    let _instance = match claim_instance(show_tx) {
+        Ok(Instance::Primary(conn)) => Some(conn),
+        Ok(Instance::AlreadyRunning) => return Ok(()),
+        // No usable session bus: run anyway, just without the single-instance check.
+        Err(_) => None,
+    };
+    let _ = SHOW_RX.set(Mutex::new(Some(show_rx)));
+
     daemon(ScxApp::new, ScxApp::update, ScxApp::view)
         .title(ScxApp::title)
         .subscription(ScxApp::subscription)
@@ -59,6 +70,7 @@ enum Message {
     TrayReady(bool),
     WindowClosed(window::Id),
     ToggleWindow,
+    ShowWindow,
     Quit,
     SnapshotReceived(AppSnapshot),
     SysfsTick,
@@ -203,6 +215,17 @@ impl ScxApp {
         .save();
     }
 
+    /// Opens the main window and records its id straight away.
+    fn show_window(&mut self) -> Task<Message> {
+        let (id, open_task) = open_main_window();
+        // Record the id right away so a rapid second request sees the
+        // window as open instead of opening another one.
+        self.main_window = Some(id);
+        // The poll was paused while hidden; show current values at once.
+        self.snapshot.kernel_status = read_kernel_status();
+        open_task
+    }
+
     /// Pushes the latest scheduler state to the tray.
     fn sync_tray(&self, snap: &AppSnapshot) {
         let handle_opt = self.tray_handle.lock().ok().and_then(|g| g.clone());
@@ -259,15 +282,14 @@ impl ScxApp {
                     self.main_window = None;
                     window::close(id)
                 } else {
-                    let (id, open_task) = open_main_window();
-                    // Record the id right away so a rapid second toggle sees the
-                    // window as open instead of opening another one.
-                    self.main_window = Some(id);
-                    // The poll was paused while hidden; show current values at once.
-                    self.snapshot.kernel_status = read_kernel_status();
-                    open_task
+                    self.show_window()
                 }
             }
+            Message::ShowWindow => match self.main_window {
+                // Already open: restore it if minimized and bring it to the front.
+                Some(id) => window::minimize(id, false).chain(window::gain_focus(id)),
+                None => self.show_window(),
+            },
             Message::Quit => iced::exit(),
             Message::SnapshotReceived(snap) => {
                 let mut refetch: Option<String> = None;
@@ -497,10 +519,26 @@ impl ScxApp {
             stream::channel(16, |output| dbus::run_listener(output, Message::RefreshRequested))
         });
         let tray_sub = Subscription::run(|| stream::channel(16, run_tray_listener));
+        let show_sub = Subscription::run(|| stream::channel(16, run_show_listener));
 
         let theme_sub = iced::system::theme_changes().map(Message::SystemThemeChanged);
 
-        Subscription::batch([sysfs_sub, window_sub, dbus_sub, tray_sub, theme_sub])
+        Subscription::batch([sysfs_sub, window_sub, dbus_sub, tray_sub, show_sub, theme_sub])
+    }
+}
+
+/// Turns "show your window" requests from a second launch into messages.
+async fn run_show_listener(mut output: iced::futures::channel::mpsc::Sender<Message>) {
+    let Some(lock) = SHOW_RX.get() else {
+        return;
+    };
+    let maybe_rx = lock.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut rx) = maybe_rx {
+        while rx.recv().await.is_some() {
+            if output.send(Message::ShowWindow).await.is_err() {
+                break;
+            }
+        }
     }
 }
 

@@ -4,7 +4,8 @@ use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
-use zbus::{Connection, Result, proxy};
+use tokio::sync::mpsc::UnboundedSender;
+use zbus::{Connection, Result, interface, proxy};
 
 #[proxy(
     interface = "org.scx.Loader",
@@ -193,4 +194,51 @@ pub async fn fetch_snapshot(inspected_sched: Option<&str>) -> AppSnapshot {
     }
 
     snap
+}
+
+/// Session-bus name and object path that identify the running app instance.
+const GUI_NAME: &str = "org.scx.Gui";
+const GUI_PATH: &str = "/org/scx/Gui";
+
+/// D-Bus object that lets a second launch ask this instance to show its window.
+struct GuiService {
+    show: UnboundedSender<()>,
+}
+
+#[interface(name = "org.scx.Gui")]
+impl GuiService {
+    /// Asks the running instance to show its window.
+    fn show_window(&self) {
+        let _ = self.show.send(());
+    }
+}
+
+/// Outcome of trying to become the only running instance.
+pub enum Instance {
+    /// This is the only copy; keep the connection alive to keep the name.
+    Primary(zbus::blocking::Connection),
+    /// Another copy is already running and has been asked to show its window.
+    AlreadyRunning,
+}
+
+/// Claims the session-bus name, or asks the instance that owns it to show its window.
+pub fn claim_instance(show: UnboundedSender<()>) -> Result<Instance> {
+    // zbus allows replacing a name's owner by default; turn that off so a
+    // second launch can never take the name from the first.
+    let claimed = zbus::blocking::connection::Builder::session()?
+        .name(GUI_NAME)?
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
+        .serve_at(GUI_PATH, GuiService { show })?
+        .build();
+
+    match claimed {
+        Ok(conn) => Ok(Instance::Primary(conn)),
+        Err(zbus::Error::NameTaken) => {
+            let conn = zbus::blocking::Connection::session()?;
+            conn.call_method(Some(GUI_NAME), GUI_PATH, Some(GUI_NAME), "ShowWindow", &())?;
+            Ok(Instance::AlreadyRunning)
+        }
+        Err(e) => Err(e),
+    }
 }
