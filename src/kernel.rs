@@ -2,6 +2,7 @@ use crate::state::KernelExtStatus;
 use std::fs;
 use std::path::Path;
 
+/// Reads the sched_ext state from sysfs.
 pub fn read_kernel_status() -> KernelExtStatus {
     let base = Path::new("/sys/kernel/sched_ext");
     if !base.exists() {

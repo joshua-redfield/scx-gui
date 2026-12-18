@@ -13,6 +13,7 @@ pub struct ScxTray {
 }
 
 impl std::fmt::Debug for ScxTray {
+    /// Debug output for the tray, leaving out the channel sender.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScxTray")
             .field("current_scheduler", &self.current_scheduler)
@@ -22,6 +23,7 @@ impl std::fmt::Debug for ScxTray {
 }
 
 impl ScxTray {
+    /// Creates the tray in its initial "nothing running" state.
     pub fn new(action_tx: UnboundedSender<TrayAction>) -> Self {
         Self {
             current_scheduler: NO_SCHEDULER.into(),
@@ -31,10 +33,12 @@ impl ScxTray {
         }
     }
 
+    /// Whether a scheduler is currently running.
     fn has_active_scheduler(&self) -> bool {
         is_scheduler_running(&self.current_scheduler)
     }
 
+    /// Sends an action to the app.
     fn send(&self, action: TrayAction) {
         let _ = self.action_tx.send(action);
     }
@@ -90,10 +94,12 @@ impl ScxTray {
 }
 
 impl ksni::Tray for ScxTray {
+    /// Identifier the tray registers with the host.
     fn id(&self) -> String {
         "org.scx.Gui".into()
     }
 
+    /// Theme icon name, chosen by whether a scheduler is running.
     fn icon_name(&self) -> String {
         if self.has_active_scheduler() {
             "preferences-system-performance".into()
@@ -102,16 +108,19 @@ impl ksni::Tray for ScxTray {
         }
     }
 
+    /// Custom pixel icon (see `build_icon_pixmap`).
     fn icon_pixmap(&self) -> Vec<Icon> {
         self.build_icon_pixmap()
     }
 
+    /// Tray title (just the app name).
     fn title(&self) -> String {
         // Just the app name: the live status goes in `tool_tip()`, and hosts
         // show both, so repeating it here would duplicate it.
         APP_NAME.into()
     }
 
+    /// Hover text showing the running scheduler and mode.
     fn tool_tip(&self) -> ksni::ToolTip {
         // Hosts that show a tooltip read this property (and ksni announces
         // changes to it); relying on the title fallback can leave it stale.
@@ -122,10 +131,12 @@ impl ksni::Tray for ScxTray {
         }
     }
 
+    /// Left-clicking the tray icon toggles the window.
     fn activate(&mut self, _x: i32, _y: i32) {
         self.send(TrayAction::ToggleWindow);
     }
 
+    /// Builds the right-click menu.
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let active_sched = self.current_scheduler.clone();
         let has_active = self.has_active_scheduler();

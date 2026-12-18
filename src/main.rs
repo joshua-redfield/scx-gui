@@ -1,5 +1,6 @@
 mod dbus;
 mod kernel;
+mod settings;
 mod state;
 mod tray;
 
@@ -12,6 +13,7 @@ use iced::theme::Mode;
 use iced::{Element, Length, Subscription, Task, Theme, daemon, stream, window};
 use kernel::read_kernel_status;
 use ksni::TrayMethods;
+use settings::Settings;
 use state::{AppSnapshot, BackendCmd, SchedMode, TrayAction, status_text};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -20,6 +22,7 @@ use tray::ScxTray;
 
 static TRAY_RX: OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayAction>>>> = OnceLock::new();
 
+/// Opens the main window and returns its id and open task.
 fn open_main_window() -> (window::Id, Task<Message>) {
     let (id, task) = window::open(window::Settings {
         size: iced::Size::new(560.0, 460.0),
@@ -37,10 +40,12 @@ fn fetch_task(inspected: Option<String>) -> Task<Message> {
     )
 }
 
+/// Renders a "Label: value" row for the status card.
 fn status_line(label: &str, value: impl std::fmt::Display) -> Element<'static, Message> {
     text(format!("{label}: {value}")).into()
 }
 
+/// Starts the iced daemon.
 pub fn main() -> iced::Result {
     daemon(ScxApp::new, ScxApp::update, ScxApp::view)
         .title(ScxApp::title)
@@ -87,7 +92,10 @@ struct ScxApp {
 }
 
 impl ScxApp {
+    /// Builds the initial state and starts the tray, snapshot and theme tasks.
     fn new() -> (Self, Task<Message>) {
+        let settings = Settings::load();
+
         let (tray_tx, tray_rx) = tokio_mpsc::unbounded_channel::<TrayAction>();
         let _ = TRAY_RX.set(Mutex::new(Some(tray_rx)));
 
@@ -112,7 +120,8 @@ impl ScxApp {
             Message::TrayReady,
         );
 
-        let init_snap = fetch_task(None);
+        // Load modes/args for the remembered scheduler right away, if there is one.
+        let init_snap = fetch_task((!settings.scheduler.is_empty()).then(|| settings.scheduler.clone()));
 
         let app = Self {
             main_window: Some(main_id),
@@ -120,11 +129,11 @@ impl ScxApp {
                 kernel_status: read_kernel_status(),
                 ..Default::default()
             },
-            selected_scheduler: String::new(),
-            selected_mode: SchedMode::Auto,
-            use_custom_args: false,
-            custom_args_input: String::new(),
-            minimize_to_tray: true,
+            selected_scheduler: settings.scheduler,
+            selected_mode: settings.mode,
+            use_custom_args: settings.use_custom_args,
+            custom_args_input: settings.custom_args,
+            minimize_to_tray: settings.minimize_to_tray,
             tray_handle,
             system_mode: Mode::None,
             action_error: None,
@@ -142,6 +151,7 @@ impl ScxApp {
         )
     }
 
+    /// Picks the light or dark theme from the system mode.
     fn theme(&self, _id: window::Id) -> Theme {
         match self.system_mode {
             Mode::Dark => Theme::Dark,
@@ -149,6 +159,7 @@ impl ScxApp {
         }
     }
 
+    /// Window title showing the running scheduler and mode.
     fn title(&self, _id: window::Id) -> String {
         format!(
             "scx-gui — {}",
@@ -156,6 +167,7 @@ impl ScxApp {
         )
     }
 
+    /// Splits the custom-args text into separate arguments.
     fn parse_args(&self) -> Vec<String> {
         self.custom_args_input
             .split_whitespace()
@@ -174,10 +186,24 @@ impl ScxApp {
         }
     }
 
+    /// Scheduler whose modes and args should be loaded (the picked one, if any).
     fn inspected_scheduler(&self) -> Option<String> {
         (!self.selected_scheduler.is_empty()).then(|| self.selected_scheduler.clone())
     }
 
+    /// Writes the current settings to disk.
+    fn save_settings(&self) {
+        Settings {
+            minimize_to_tray: self.minimize_to_tray,
+            scheduler: self.selected_scheduler.clone(),
+            mode: self.selected_mode,
+            use_custom_args: self.use_custom_args,
+            custom_args: self.custom_args_input.clone(),
+        }
+        .save();
+    }
+
+    /// Pushes the latest scheduler state to the tray.
     fn sync_tray(&self, snap: &AppSnapshot) {
         let handle_opt = self.tray_handle.lock().ok().and_then(|g| g.clone());
         if let Some(handle) = handle_opt {
@@ -196,6 +222,7 @@ impl ScxApp {
         }
     }
 
+    /// Runs a command, then refreshes the snapshot.
     fn run_backend_cmd(&self, cmd: BackendCmd) -> Task<Message> {
         let inspected = self.inspected_scheduler();
 
@@ -206,6 +233,7 @@ impl ScxApp {
         .chain(fetch_task(inspected))
     }
 
+    /// Handles every message and returns any follow-up task.
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TrayReady(ok) => {
@@ -243,7 +271,12 @@ impl ScxApp {
             Message::Quit => iced::exit(),
             Message::SnapshotReceived(snap) => {
                 let mut refetch: Option<String> = None;
-                if self.selected_scheduler.is_empty() {
+                // A remembered scheduler may no longer be installed.
+                let stale = snap.connected
+                    && !snap.supported_schedulers.is_empty()
+                    && snap.current_scheduler != self.selected_scheduler
+                    && !snap.supported_schedulers.contains(&self.selected_scheduler);
+                if self.selected_scheduler.is_empty() || stale {
                     if snap.is_running() {
                         self.selected_scheduler
                             .clone_from(&snap.current_scheduler);
@@ -251,6 +284,10 @@ impl ScxApp {
                         self.selected_scheduler.clone_from(first);
                     }
                     self.selected_mode = snap.current_mode;
+                    // The modes in this snapshot were loaded for a different selection.
+                    if !self.selected_scheduler.is_empty() {
+                        refetch = Some(self.selected_scheduler.clone());
+                    }
                 } else if snap.connected
                     && snap.is_running()
                     && (snap.current_scheduler != self.snapshot.current_scheduler
@@ -282,22 +319,27 @@ impl ScxApp {
             }
             Message::SchedulerSelected(sched) => {
                 self.selected_scheduler.clone_from(&sched);
+                self.save_settings();
                 fetch_task(Some(sched))
             }
             Message::ModeSelected(mode) => {
                 self.selected_mode = mode;
+                self.save_settings();
                 Task::none()
             }
             Message::ToggleCustomArgs(enabled) => {
                 self.use_custom_args = enabled;
+                self.save_settings();
                 Task::none()
             }
             Message::CustomArgsChanged(val) => {
                 self.custom_args_input = val;
+                self.save_settings();
                 Task::none()
             }
             Message::ToggleMinimizeToTray(val) => {
                 self.minimize_to_tray = val;
+                self.save_settings();
                 Task::none()
             }
             Message::StartClicked | Message::SwitchClicked => {
@@ -323,6 +365,7 @@ impl ScxApp {
         }
     }
 
+    /// Builds the window layout.
     fn view(&self, _id: window::Id) -> Element<'_, Message> {
         let conn_label = if self.snapshot.connected {
             text("● org.scx.Loader Connected")
@@ -441,6 +484,7 @@ impl ScxApp {
         body.into()
     }
 
+    /// Collects the background event sources (timer, window, D-Bus, tray, theme).
     fn subscription(&self) -> Subscription<Message> {
         // The kernel status is only shown in the window, so only poll while it is open.
         let sysfs_sub = if self.main_window.is_some() {
@@ -460,6 +504,7 @@ impl ScxApp {
     }
 }
 
+/// Forwards tray menu actions to the app as messages.
 async fn run_tray_listener(mut output: iced::futures::channel::mpsc::Sender<Message>) {
     let Some(lock) = TRAY_RX.get() else {
         return;

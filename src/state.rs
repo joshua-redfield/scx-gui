@@ -11,6 +11,7 @@ pub fn is_scheduler_running(name: &str) -> bool {
     !name.is_empty() && name != NO_SCHEDULER
 }
 
+/// Formats a scheduler and mode like "scx_cake (Gaming)".
 pub fn status_text(scheduler: &str, mode: SchedMode) -> String {
     format!("{scheduler} ({})", mode.label())
 }
@@ -34,6 +35,7 @@ impl SchedMode {
         Self::Server,
     ];
 
+    /// Converts the loader's numeric mode to a `SchedMode` (unknown values become Auto).
     pub fn from_u32(v: u32) -> Self {
         match v {
             1 => Self::Gaming,
@@ -44,6 +46,7 @@ impl SchedMode {
         }
     }
 
+    /// Display name of the mode.
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
@@ -56,6 +59,7 @@ impl SchedMode {
 }
 
 impl std::fmt::Display for SchedMode {
+    /// Displays the mode by its label.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.label())
     }
@@ -81,12 +85,14 @@ pub struct AppSnapshot {
 }
 
 impl AppSnapshot {
+    /// Whether a scheduler is currently running.
     pub fn is_running(&self) -> bool {
         is_scheduler_running(&self.current_scheduler)
     }
 }
 
 impl Default for AppSnapshot {
+    /// Starting snapshot, before anything has been read.
     fn default() -> Self {
         Self {
             connected: false,

@@ -12,21 +12,31 @@ use zbus::{Connection, Result, proxy};
     default_path = "/org/scx/Loader"
 )]
 pub trait ScxLoader {
+    /// Starts a scheduler using one of the loader's preset modes.
     async fn start_scheduler(&self, scx_name: &str, sched_mode: u32) -> Result<()>;
+    /// Starts a scheduler with explicit command-line arguments.
     async fn start_scheduler_with_args(&self, scx_name: &str, scx_args: &[String]) -> Result<()>;
+    /// Switches the running scheduler to another one using a preset mode.
     async fn switch_scheduler(&self, scx_name: &str, sched_mode: u32) -> Result<()>;
+    /// Switches the running scheduler to another one with explicit arguments.
     async fn switch_scheduler_with_args(&self, scx_name: &str, scx_args: &[String]) -> Result<()>;
+    /// Stops the running scheduler.
     async fn stop_scheduler(&self) -> Result<()>;
 
+    /// Lists the modes the loader has configured for a scheduler.
     async fn scheduler_modes(&self, scx_name: &str) -> Result<Vec<u32>>;
+    /// Returns the arguments the loader uses for each mode of a scheduler.
     async fn scheduler_mode_args(&self, scx_name: &str) -> Result<Vec<(u32, Vec<String>)>>;
 
+    /// Name of the scheduler that is currently running.
     #[zbus(property)]
     fn current_scheduler(&self) -> Result<String>;
 
+    /// Mode of the running scheduler.
     #[zbus(property)]
     fn scheduler_mode(&self) -> Result<u32>;
 
+    /// Schedulers the loader is able to run.
     #[zbus(property)]
     fn supported_schedulers(&self) -> Result<Vec<String>>;
 }
@@ -35,6 +45,7 @@ pub trait ScxLoader {
 /// connection (socket + auth handshake) per call.
 static BUS: AsyncMutex<Option<Connection>> = AsyncMutex::const_new(None);
 
+/// Returns the shared system-bus connection, connecting on first use.
 async fn system_bus() -> Result<Connection> {
     let mut guard = BUS.lock().await;
     if let Some(conn) = guard.as_ref() {
@@ -50,10 +61,7 @@ async fn reset_bus() {
     *BUS.lock().await = None;
 }
 
-/// Watches `org.scx.Loader` for property changes and sends `msg` through
-/// `output` (once per burst of changes) so the caller can refresh its state.
-/// Reconnects on its own if the bus or the service goes away, and returns only
-/// when `output` is closed.
+/// Watches the loader for changes and sends `msg` once per burst, reconnecting if it drops.
 pub async fn run_listener<M, S>(mut output: S, msg: M)
 where
     M: Clone,
@@ -70,6 +78,7 @@ where
     }
 }
 
+/// Runs one connect-and-watch session; `Ok(false)` means the receiver is gone.
 async fn listen_once<M, S>(output: &mut S, msg: &M) -> Result<bool>
 where
     M: Clone,
@@ -98,10 +107,12 @@ where
     }
 }
 
+/// Runs a command against the loader, with errors as plain strings.
 pub async fn execute_cmd(cmd: BackendCmd) -> std::result::Result<(), String> {
     run_cmd(cmd).await.map_err(|e| e.to_string())
 }
 
+/// Maps each `BackendCmd` to its D-Bus call.
 async fn run_cmd(cmd: BackendCmd) -> Result<()> {
     let conn = system_bus().await?;
     let proxy = ScxLoaderProxy::new(&conn).await?;
@@ -123,6 +134,7 @@ async fn run_cmd(cmd: BackendCmd) -> Result<()> {
     }
 }
 
+/// Reads the loader and kernel state into a fresh snapshot.
 pub async fn fetch_snapshot(inspected_sched: Option<&str>) -> AppSnapshot {
     let mut snap = AppSnapshot {
         kernel_status: read_kernel_status(),
