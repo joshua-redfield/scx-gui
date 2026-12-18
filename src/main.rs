@@ -215,14 +215,16 @@ impl ScxApp {
                 Task::none()
             }
             Message::WindowClosed(id) => {
+                // A tray "Hide" clears `main_window` before the close event
+                // arrives, so only a close the user made (window still tracked)
+                // can quit the app.
                 if self.main_window == Some(id) {
                     self.main_window = None;
+                    if !self.minimize_to_tray || !self.tray_ok {
+                        return iced::exit();
+                    }
                 }
-                if (!self.minimize_to_tray || !self.tray_ok) && self.main_window.is_none() {
-                    iced::exit()
-                } else {
-                    Task::none()
-                }
+                Task::none()
             }
             Message::ToggleWindow => {
                 if let Some(id) = self.main_window {
