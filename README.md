@@ -14,7 +14,7 @@ Built with Rust, [iced](https://iced.rs), [zbus](https://github.com/z-galaxy/zbu
 - **Stays in sync**: changes made elsewhere (the tray, `scxctl`, another client) are picked up automatically through D-Bus property signals. If the bus or the service goes away, the app reconnects on its own.
 - **Follows your system theme**: light or dark, matching the desktop, including after the window is restored from the tray.
 - **Optional background mode**: closing the window can keep the app running in the tray (on by default, toggled in the window). If the tray can't be created, closing the window quits the app.
-- **Settings Saved**: Various application window settings are now saved.
+- **Settings**: Various application window settings are now saved. There is also a new settings Window to toggle between a minimal or advanced mode.
 
 ## Requirements
 
@@ -56,6 +56,7 @@ Closing the window hides it to the tray when **Keep running in system tray when 
 | `src/kernel.rs` | Reads sched_ext status from `/sys/kernel/sched_ext` |
 | `src/tray.rs` | System tray icon, tooltip, and menu |
 | `src/state.rs` | Shared types: scheduler modes, app snapshot, and backend commands |
+| `src/settings.rs` | Widgets remmeber previous states and settings page |
 
 ## License
 
