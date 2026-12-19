@@ -60,15 +60,6 @@ fn status_line(label: &str, value: impl std::fmt::Display) -> Element<'static, M
 
 /// Starts the iced daemon.
 pub fn main() -> iced::Result {
-    // DEBUG: which display backend is in use
-    eprintln!(
-        "[debug] session={:?} WAYLAND_DISPLAY={:?} DISPLAY={:?} WINIT_UNIX_BACKEND={:?}",
-        std::env::var("XDG_SESSION_TYPE").ok(),
-        std::env::var("WAYLAND_DISPLAY").ok(),
-        std::env::var("DISPLAY").ok(),
-        std::env::var("WINIT_UNIX_BACKEND").ok(),
-    );
-
     // Only one copy runs: a second launch asks the first to show its window, then exits.
     let (show_tx, show_rx) = tokio_mpsc::unbounded_channel::<()>();
     let _instance = match claim_instance(show_tx) {
@@ -111,7 +102,6 @@ enum Message {
     TrayCmd(BackendCmd),
     ActionDone(Result<(), String>),
     SystemThemeChanged(Mode),
-    WindowResized(window::Id, iced::Size),
 }
 
 /// Which page the window is showing.
@@ -270,7 +260,6 @@ impl ScxApp {
             return Task::none();
         };
         let (size, min_size) = window_limits(self.page, self.ui_mode);
-        eprintln!("[debug] fit_window id={id:?} -> size={size:?} min={min_size:?}");
         // On Wayland a plain resize request is invisible to iced, but a window that is
         // outside its size limits is resized by the compositor, which iced does see.
         // So cap the window at the new size. The cap is lifted first so the minimum
@@ -285,11 +274,6 @@ impl ScxApp {
     fn change_view(&mut self, change: impl FnOnce(&mut Self)) -> Task<Message> {
         let before = window_limits(self.page, self.ui_mode);
         change(self);
-        eprintln!(
-            "[debug] change_view {:?} -> {:?}",
-            before,
-            window_limits(self.page, self.ui_mode)
-        );
         if window_limits(self.page, self.ui_mode) == before {
             Task::none()
         } else {
@@ -451,10 +435,6 @@ impl ScxApp {
             }
             Message::ActionDone(res) => {
                 self.action_error = res.err();
-                Task::none()
-            }
-            Message::WindowResized(id, size) => {
-                eprintln!("[debug] window {id:?} reported size {size:?}");
                 Task::none()
             }
             Message::SystemThemeChanged(mode) => {
@@ -628,7 +608,6 @@ impl ScxApp {
             Subscription::none()
         };
         let window_sub = window::close_events().map(Message::WindowClosed);
-        let resize_sub = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
         let dbus_sub = Subscription::run(|| {
             stream::channel(16, |output| dbus::run_listener(output, Message::RefreshRequested))
         });
@@ -637,9 +616,7 @@ impl ScxApp {
 
         let theme_sub = iced::system::theme_changes().map(Message::SystemThemeChanged);
 
-        Subscription::batch([
-            sysfs_sub, window_sub, resize_sub, dbus_sub, tray_sub, show_sub, theme_sub,
-        ])
+        Subscription::batch([sysfs_sub, window_sub, dbus_sub, tray_sub, show_sub, theme_sub])
     }
 }
 
