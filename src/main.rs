@@ -7,7 +7,8 @@ mod tray;
 use dbus::{Instance, claim_instance, execute_cmd, fetch_snapshot};
 use futures_util::SinkExt;
 use iced::widget::{
-    button, checkbox, column, container, pick_list, radio, row, rule, text, text_input,
+    button, checkbox, column, container, pick_list, radio, row, rule, text, text_editor,
+    text_input,
 };
 use iced::theme::Mode;
 use iced::{Element, Length, Subscription, Task, Theme, daemon, stream, window};
@@ -33,9 +34,10 @@ static TRAY_RX: RxSlot<TrayAction> = OnceLock::new();
 /// Window size and minimum size that fit a page in the given interface mode.
 fn window_limits(page: Page, ui_mode: UiMode) -> (iced::Size, iced::Size) {
     let ((w, h), (min_w, min_h)) = match (page, ui_mode) {
-        (Page::Main, UiMode::Advanced) => ((620.0, 660.0), (620.0, 660.0)),
-        (Page::Main, UiMode::Minimal) => ((620.0, 270.0), (620.0, 270.0)),
-        (Page::Settings, _) => ((560.0, 240.0), (440.0, 200.0)),
+        (Page::Main, UiMode::Advanced) => ((620.0, 635.0), (620.0, 635.0)),
+        (Page::Main, UiMode::Minimal) => ((620.0, 275.0), (620.0, 275.0)),
+        (Page::Settings, _) => ((560.0, 200.0), (560.0, 200.0)),
+        (Page::Error, _) => ((560.0, 300.0), (560.0, 300.0)),
     };
     (iced::Size::new(w, h), iced::Size::new(min_w, min_h))
 }
@@ -104,6 +106,14 @@ enum Message {
     ToggleMinimizeToTray(bool),
     OpenSettings,
     CloseSettings,
+    /// Open the Error page with the current error.
+    OpenError,
+    /// Return from the Error page to the main page.
+    CloseError,
+    /// A cursor or selection action in the read-only error text box.
+    ErrorEditorAction(text_editor::Action),
+    /// Copy the full error text to the clipboard.
+    CopyError,
     UiModeSelected(UiMode),
     StartClicked,
     SwitchClicked,
@@ -120,6 +130,7 @@ enum Message {
 enum Page {
     Main,
     Settings,
+    Error,
 }
 
 struct ScxApp {
@@ -137,6 +148,8 @@ struct ScxApp {
     tray_handle: Arc<Mutex<Option<ksni::Handle<ScxTray>>>>,
     system_mode: Mode,
     action_error: Option<String>,
+    /// Read-only text of the error shown on the Error page.
+    error_content: text_editor::Content,
     tray_ok: bool,
 }
 
@@ -189,6 +202,7 @@ impl ScxApp {
             tray_handle,
             system_mode: Mode::None,
             action_error: None,
+            error_content: text_editor::Content::new(),
             tray_ok: true,
         };
 
@@ -450,6 +464,21 @@ impl ScxApp {
             Message::CustomArgsChanged(val) => self.set_and_save(|s| s.custom_args_input = val),
             Message::OpenSettings => self.change_view(|s| s.page = Page::Settings),
             Message::CloseSettings => self.change_view(|s| s.page = Page::Main),
+            Message::OpenError => {
+                // Show a copy taken now, so the text can't change while it is being read.
+                let err = self.current_error().unwrap_or_default().to_owned();
+                self.error_content = text_editor::Content::with_text(&err);
+                self.change_view(|s| s.page = Page::Error)
+            }
+            Message::CloseError => self.change_view(|s| s.page = Page::Main),
+            Message::ErrorEditorAction(action) => {
+                // Read-only: allow selecting and scrolling, but not editing.
+                if !action.is_edit() {
+                    self.error_content.perform(action);
+                }
+                Task::none()
+            }
+            Message::CopyError => iced::clipboard::write(self.error_content.text()),
             Message::UiModeSelected(mode) => self.change_view(|s| {
                 s.ui_mode = mode;
                 s.save_settings();
@@ -485,6 +514,7 @@ impl ScxApp {
         match self.page {
             Page::Main => self.main_view(),
             Page::Settings => self.settings_view(),
+            Page::Error => self.error_view(),
         }
     }
 
@@ -497,9 +527,6 @@ impl ScxApp {
             body = body.push(self.status_card());
         }
         body = body.push(self.control_card());
-        if let Some(banner) = self.error_banner() {
-            body = body.push(banner);
-        }
         body.into()
     }
 
@@ -561,6 +588,19 @@ impl ScxApp {
             self.mode_radios()
         };
 
+        // The button row stays a fixed height; errors get their own page instead of
+        // growing the window, so the "View error" button only appears when needed.
+        let mut actions = row![self.action_buttons(has_selection)]
+            .spacing(12)
+            .align_y(iced::Alignment::Center);
+        if self.current_error().is_some() {
+            actions = actions.push(
+                button("View error")
+                    .style(button::danger)
+                    .on_press(Message::OpenError),
+            );
+        }
+
         let mut control_col = column![
             text("Scheduler Control").size(15),
             row![text("Scheduler:"), sched_picker]
@@ -570,7 +610,7 @@ impl ScxApp {
                 .label("Pass custom CLI arguments instead of profile mode")
                 .on_toggle(Message::ToggleCustomArgs),
             args_or_mode,
-            self.action_buttons(has_selection),
+            actions,
         ]
         .spacing(8);
 
@@ -622,15 +662,34 @@ impl ScxApp {
         .into()
     }
 
-    /// Error box shown when an action failed or the loader is unreachable.
-    fn error_banner(&self) -> Option<Element<'_, Message>> {
-        let err = self.action_error.as_ref().or(self.snapshot.error_banner.as_ref())?;
-        Some(
-            container(text(format!("Error: {err}")))
-                .padding(10)
-                .width(Length::Fill)
-                .into(),
-        )
+    /// The current error: a failed action, or the loader being unreachable.
+    fn current_error(&self) -> Option<&str> {
+        self.action_error
+            .as_deref()
+            .or(self.snapshot.error_banner.as_deref())
+    }
+
+    /// The error page: the full message in a read-only, copyable text box.
+    fn error_view(&self) -> Element<'_, Message> {
+        let header = row![
+            button("← Back").on_press(Message::CloseError),
+            text("Error").size(20),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+
+        column![
+            header,
+            rule::horizontal(1),
+            // Read-only (edits are ignored in update); fills the page so long messages scroll.
+            text_editor(&self.error_content)
+                .on_action(Message::ErrorEditorAction)
+                .height(Length::Fill),
+            button("Copy").on_press(Message::CopyError),
+        ]
+        .spacing(12)
+        .padding(16)
+        .into()
     }
 
     /// The settings page: interface mode and tray behavior.
