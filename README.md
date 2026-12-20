@@ -3,9 +3,11 @@
 A small desktop app for managing [sched_ext](https://docs.kernel.org/scheduler/sched-ext.html) CPU schedulers on Linux. It talks to the `scx_loader` D-Bus service, so you can start, switch, and stop schedulers from a window or straight from the system tray.
 
 **Minimal mode:**
+
 ![scx-gui minimal](assets/min.png)
 
 **Advanced mode:**
+
 ![scx-gui minimal](assets/adv.png)
 
 Built with Rust, [iced](https://iced.rs), [zbus](https://github.com/z-galaxy/zbus), and [ksni](https://github.com/iovxw/ksni).
