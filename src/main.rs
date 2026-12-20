@@ -436,10 +436,14 @@ impl ScxApp {
                     return Task::none();
                 }
                 self.applied_fetch = seq;
-                // A failed fetch has no scheduler list; keep the last good one so the
-                // picker and tray menu don't go empty while the loader is unreachable.
+                // A failed fetch has no scheduler state. Keep the last known list and
+                // running scheduler and mode, so the picker, title and tray don't
+                // claim nothing is running just because the loader is unreachable.
                 if !snap.connected {
                     snap.supported_schedulers = Arc::clone(&self.snapshot.supported_schedulers);
+                    snap.current_scheduler
+                        .clone_from(&self.snapshot.current_scheduler);
+                    snap.current_mode = self.snapshot.current_mode;
                 }
                 let refetch = self.follow_snapshot(&snap);
                 self.sync_tray(&snap, seq);
@@ -555,7 +559,15 @@ impl ScxApp {
         container(
             column![
                 text("Live Status").size(15),
-                status_line("Loader Scheduler", &self.snapshot.current_scheduler),
+                status_line(
+                    "Loader Scheduler",
+                    // The loader reports "unknown" when nothing is running; show "none".
+                    if self.snapshot.is_running() {
+                        self.snapshot.current_scheduler.as_str()
+                    } else {
+                        "none"
+                    },
+                ),
                 status_line("Loader Mode", self.snapshot.current_mode.label()),
                 status_line("Kernel State", &self.snapshot.kernel_status.state),
                 status_line("Kernel Root Ops", &self.snapshot.kernel_status.root_ops),

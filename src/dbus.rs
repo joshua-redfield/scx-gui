@@ -62,6 +62,12 @@ async fn reset_bus() {
     *BUS.lock().await = None;
 }
 
+/// Returns a proxy for the loader on the shared system-bus connection.
+async fn loader_proxy() -> Result<ScxLoaderProxy<'static>> {
+    let conn = system_bus().await?;
+    ScxLoaderProxy::new(&conn).await
+}
+
 /// Watches the loader for changes and sends `msg` once per burst, reconnecting if it drops.
 pub async fn run_listener<M, S>(mut output: S, msg: M)
 where
@@ -85,8 +91,7 @@ where
     M: Clone,
     S: Sink<M> + Unpin,
 {
-    let conn = system_bus().await?;
-    let proxy = ScxLoaderProxy::new(&conn).await?;
+    let proxy = loader_proxy().await?;
     let mut sched_stream = proxy.receive_current_scheduler_changed().await;
     let mut mode_stream = proxy.receive_scheduler_mode_changed().await;
 
@@ -115,8 +120,7 @@ pub async fn execute_cmd(cmd: BackendCmd) -> std::result::Result<(), String> {
 
 /// Maps each `BackendCmd` to its D-Bus call.
 async fn run_cmd(cmd: BackendCmd) -> Result<()> {
-    let conn = system_bus().await?;
-    let proxy = ScxLoaderProxy::new(&conn).await?;
+    let proxy = loader_proxy().await?;
 
     match cmd {
         BackendCmd::Start { scheduler, mode } => {
@@ -142,16 +146,47 @@ pub async fn fetch_snapshot(inspected_sched: Option<&str>) -> AppSnapshot {
         ..Default::default()
     };
 
-    let Ok(conn) = system_bus().await else {
-        snap.error_banner = Some("System D-Bus connection failed".into());
-        return snap;
+    let proxy = match connect_loader().await {
+        Ok(proxy) => proxy,
+        Err(msg) => {
+            snap.error_banner = Some(msg);
+            return snap;
+        }
     };
 
-    let Ok(proxy) = ScxLoaderProxy::new(&conn).await else {
-        snap.error_banner = Some("Failed to bind org.scx.Loader proxy".into());
+    if let Err(msg) = read_loader_state(&proxy, &mut snap).await {
+        snap.error_banner = Some(msg);
         return snap;
-    };
+    }
 
+    // Inspect the scheduler picked in the UI, else the one that is running.
+    let running_sched = snap.is_running().then(|| snap.current_scheduler.clone());
+    let target = inspected_sched
+        .filter(|s| !s.is_empty())
+        .or(running_sched.as_deref());
+
+    if let Some(target) = target {
+        read_mode_info(&proxy, target, &mut snap).await;
+    }
+
+    snap
+}
+
+/// Connects to the loader, with a readable message for each way that can fail.
+async fn connect_loader() -> std::result::Result<ScxLoaderProxy<'static>, String> {
+    let conn = system_bus()
+        .await
+        .map_err(|_| "System D-Bus connection failed".to_string())?;
+    ScxLoaderProxy::new(&conn)
+        .await
+        .map_err(|_| "Failed to bind org.scx.Loader proxy".to_string())
+}
+
+/// Fills in what is running and what the loader supports, or returns the error to show.
+async fn read_loader_state(
+    proxy: &ScxLoaderProxy<'_>,
+    snap: &mut AppSnapshot,
+) -> std::result::Result<(), String> {
     // The three property reads are independent, so issue them together.
     match tokio::join!(
         proxy.current_scheduler(),
@@ -163,37 +198,29 @@ pub async fn fetch_snapshot(inspected_sched: Option<&str>) -> AppSnapshot {
             snap.current_scheduler = sched;
             snap.current_mode = SchedMode::from_u32(mode);
             snap.supported_schedulers = Arc::new(supported);
+            Ok(())
         }
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-            snap.connected = false;
-            snap.error_banner = Some(format!("scx_loader unavailable: {e}"));
-            return snap;
+            Err(format!("scx_loader unavailable: {e}"))
         }
     }
+}
 
-    // Inspect the scheduler picked in the UI, else the one that is running.
-    let running_sched = snap.is_running().then(|| snap.current_scheduler.clone());
-    let target = inspected_sched
-        .filter(|s| !s.is_empty())
-        .or(running_sched.as_deref());
-
-    if let Some(target) = target {
-        let (modes, args) = tokio::join!(
-            proxy.scheduler_modes(target),
-            proxy.scheduler_mode_args(target),
-        );
-        if let Ok(modes) = modes {
-            snap.configured_modes = modes.into_iter().map(SchedMode::from_u32).collect();
-        }
-        if let Ok(args) = args {
-            snap.mode_args = args
-                .into_iter()
-                .map(|(m, a)| (SchedMode::from_u32(m), a))
-                .collect();
-        }
+/// Fills in the configured modes and per-mode arguments for one scheduler.
+async fn read_mode_info(proxy: &ScxLoaderProxy<'_>, target: &str, snap: &mut AppSnapshot) {
+    let (modes, args) = tokio::join!(
+        proxy.scheduler_modes(target),
+        proxy.scheduler_mode_args(target),
+    );
+    if let Ok(modes) = modes {
+        snap.configured_modes = modes.into_iter().map(SchedMode::from_u32).collect();
     }
-
-    snap
+    if let Ok(args) = args {
+        snap.mode_args = args
+            .into_iter()
+            .map(|(m, a)| (SchedMode::from_u32(m), a))
+            .collect();
+    }
 }
 
 /// Session-bus name and object path that identify the running app instance.
