@@ -10,6 +10,8 @@ pub struct ScxTray {
     pub current_scheduler: String,
     pub current_mode: SchedMode,
     pub supported_schedulers: Vec<String>,
+    /// Number of the newest snapshot applied to this tray; older ones are ignored.
+    pub synced_seq: u64,
     action_tx: UnboundedSender<TrayAction>,
 }
 
@@ -30,6 +32,7 @@ impl ScxTray {
             current_scheduler: NO_SCHEDULER.into(),
             current_mode: SchedMode::Auto,
             supported_schedulers: Vec::new(),
+            synced_seq: 0,
             action_tx,
         }
     }

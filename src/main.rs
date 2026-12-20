@@ -15,6 +15,7 @@ use kernel::read_kernel_status;
 use ksni::TrayMethods;
 use settings::Settings;
 use state::{AppSnapshot, BackendCmd, SchedMode, TrayAction, UiMode, status_text};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -22,6 +23,9 @@ use tray::ScxTray;
 
 /// A channel receiver parked in a static until its subscription takes it.
 type RxSlot<T> = OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<T>>>>;
+
+/// Counts fetches as they start, so results can be told apart by age.
+static FETCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 static SHOW_RX: RxSlot<()> = OnceLock::new();
 static TRAY_RX: RxSlot<TrayAction> = OnceLock::new();
@@ -51,8 +55,12 @@ fn open_main_window(page: Page, ui_mode: UiMode) -> (window::Id, Task<Message>) 
 /// Loads a fresh snapshot, with modes/args for `inspected` (or the running scheduler).
 fn fetch_task(inspected: Option<String>) -> Task<Message> {
     Task::perform(
-        async move { fetch_snapshot(inspected.as_deref()).await },
-        Message::SnapshotReceived,
+        async move {
+            // Numbered when it starts: a later-started fetch always outranks an earlier one.
+            let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            (seq, fetch_snapshot(inspected.as_deref()).await)
+        },
+        |(seq, snap)| Message::SnapshotReceived(seq, snap),
     )
 }
 
@@ -87,7 +95,7 @@ enum Message {
     ToggleWindow,
     ShowWindow,
     Quit,
-    SnapshotReceived(AppSnapshot),
+    SnapshotReceived(u64, AppSnapshot),
     SysfsTick,
     SchedulerSelected(String),
     ModeSelected(SchedMode),
@@ -117,6 +125,8 @@ enum Page {
 struct ScxApp {
     main_window: Option<window::Id>,
     snapshot: AppSnapshot,
+    /// Number of the newest fetch applied so far; older results are dropped.
+    applied_fetch: u64,
     selected_scheduler: String,
     selected_mode: SchedMode,
     use_custom_args: bool,
@@ -168,6 +178,7 @@ impl ScxApp {
                 kernel_status: read_kernel_status(),
                 ..Default::default()
             },
+            applied_fetch: 0,
             selected_scheduler: settings.scheduler,
             selected_mode: settings.mode,
             use_custom_args: settings.use_custom_args,
@@ -214,6 +225,11 @@ impl ScxApp {
             .split_whitespace()
             .map(ToString::to_string)
             .collect()
+    }
+
+    /// Whether custom args are enabled but still blank, which would launch with no flags.
+    fn args_missing(&self) -> bool {
+        self.use_custom_args && self.custom_args_input.trim().is_empty()
     }
 
     /// Start or switch to the selected scheduler, with custom args if enabled.
@@ -329,8 +345,8 @@ impl ScxApp {
         }
     }
 
-    /// Pushes the latest scheduler state to the tray.
-    fn sync_tray(&self, snap: &AppSnapshot) {
+    /// Pushes a snapshot to the tray; `seq` is its fetch number, so late updates are ignored.
+    fn sync_tray(&self, snap: &AppSnapshot, seq: u64) {
         let handle_opt = self.tray_handle.lock().ok().and_then(|g| g.clone());
         if let Some(handle) = handle_opt {
             let sched = snap.current_scheduler.clone();
@@ -338,7 +354,12 @@ impl ScxApp {
             let supported = Arc::clone(&snap.supported_schedulers);
             tokio::spawn(async move {
                 handle
-                    .update(|t| {
+                    .update(move |t| {
+                        // Updates are spawned separately and can arrive out of order.
+                        if seq < t.synced_seq {
+                            return;
+                        }
+                        t.synced_seq = seq;
                         t.current_scheduler.clone_from(&sched);
                         t.current_mode = mode;
                         t.supported_schedulers = (*supported).clone();
@@ -365,7 +386,7 @@ impl ScxApp {
             Message::TrayReady(ok) => {
                 self.tray_ok = ok;
                 // The first snapshot may have arrived before the tray existed.
-                self.sync_tray(&self.snapshot);
+                self.sync_tray(&self.snapshot, self.applied_fetch);
                 Task::none()
             }
             Message::WindowClosed(id) => {
@@ -394,14 +415,20 @@ impl ScxApp {
                 None => self.show_window(),
             },
             Message::Quit => iced::exit(),
-            Message::SnapshotReceived(mut snap) => {
+            Message::SnapshotReceived(seq, mut snap) => {
+                // A fetch that started earlier can finish later; never let it
+                // overwrite a newer result.
+                if seq < self.applied_fetch {
+                    return Task::none();
+                }
+                self.applied_fetch = seq;
                 // A failed fetch has no scheduler list; keep the last good one so the
                 // picker and tray menu don't go empty while the loader is unreachable.
                 if !snap.connected {
                     snap.supported_schedulers = Arc::clone(&self.snapshot.supported_schedulers);
                 }
                 let refetch = self.follow_snapshot(&snap);
-                self.sync_tray(&snap);
+                self.sync_tray(&snap, seq);
                 self.snapshot = snap;
                 // The modes and args in this snapshot belong to the old
                 // selection, so load them for the new one.
@@ -527,7 +554,7 @@ impl ScxApp {
         .placeholder("Select scheduler...");
 
         let args_or_mode: Element<'_, Message> = if self.use_custom_args {
-            text_input("e.g. -k -c 0", &self.custom_args_input)
+            text_input("Required, e.g. -k -c 0", &self.custom_args_input)
                 .on_input(Message::CustomArgsChanged)
                 .into()
         } else {
@@ -581,12 +608,14 @@ impl ScxApp {
     /// The Start / Apply / Stop buttons, enabled to match what is running.
     fn action_buttons(&self, has_selection: bool) -> Element<'_, Message> {
         let is_running = self.snapshot.is_running();
+        // Start and Apply need a scheduler, and args too when custom args are on.
+        let can_launch = has_selection && !self.args_missing();
 
         row![
             button("Start")
-                .on_press_maybe((has_selection && !is_running).then_some(Message::StartClicked)),
+                .on_press_maybe((can_launch && !is_running).then_some(Message::StartClicked)),
             button("Apply")
-                .on_press_maybe((has_selection && is_running).then_some(Message::SwitchClicked)),
+                .on_press_maybe((can_launch && is_running).then_some(Message::SwitchClicked)),
             button("Stop").on_press_maybe(is_running.then_some(Message::StopClicked)),
         ]
         .spacing(8)
