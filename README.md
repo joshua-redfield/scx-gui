@@ -15,11 +15,11 @@ Built with Rust, [iced](https://iced.rs), [zbus](https://github.com/z-galaxy/zbu
 - **Start, switch, and stop** any scheduler that `scx_loader` reports as supported.
 - **Profile modes**: Auto, Gaming, PowerSave, LowLatency, and Server. Modes marked with `*` are configured for the selected scheduler, and the resolved arguments for each mode are listed in the window.
 - **Custom CLI arguments**: pass your own arguments to a scheduler instead of a profile mode.
-- **Live status**: shows the loader's current scheduler and mode, plus kernel state from `/sys/kernel/sched_ext` (state, root ops, switch-all). The kernel values refresh every second while the window is open.
-- **System tray**: a tray icon that turns green while a scheduler is running. The menu lets you pick a scheduler, change the mode, stop the scheduler, show or hide the window, and quit. The tooltip shows the active scheduler and mode.
+- **Live status**: shows the loader's current scheduler and mode, plus kernel state from `/sys/kernel/sched_ext` (state, root ops, switch-all).
+- **System tray**: a tray icon that turns green while a scheduler is running. The menu lets you pick a scheduler, change the mode, stop the scheduler, show or hide the window, and quit.
 - **Stays in sync**: changes made elsewhere (the tray, `scxctl`, another client) are picked up automatically through D-Bus property signals. If the bus or the service goes away, the app reconnects on its own.
-- **Follows your system theme**: light or dark, matching the desktop, including after the window is restored from the tray.
-- **Optional background mode**: closing the window can keep the app running in the tray (on by default, toggled in the window). If the tray can't be created, closing the window quits the app.
+- **Follows your system theme**: light or dark, matching the desktop.
+- **Optional background mode**: closing the window can keep the app running in the tray (on by default, toggled in the window).
 - **Settings**: Various application window settings are now saved. There is also a new settings Window to toggle between a minimal or advanced mode.
 
 ## Requirements
@@ -49,7 +49,7 @@ cargo build --release
 1. Launch the app. The header shows whether `org.scx.Loader` is connected.
 2. Choose a scheduler from the picker.
 3. Pick a profile mode, or tick **Pass custom CLI arguments** and enter arguments such as `-k -c 0`.
-4. Press **Start**. If a scheduler is already running, the button becomes **Switch / Apply**, and **Stop** unloads it.
+4. Press **Start**. If a scheduler is already running, the button becomes **Apply**, and **Stop** unloads it.
 
 Closing the window hides it to the tray when **Keep running in system tray when window is closed** is checked. Left-click the tray icon to show or hide the window, or use the tray menu to quit.
 
