@@ -20,8 +20,11 @@ use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use tray::ScxTray;
 
-static SHOW_RX: OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<()>>>> = OnceLock::new();
-static TRAY_RX: OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayAction>>>> = OnceLock::new();
+/// A channel receiver parked in a static until its subscription takes it.
+type RxSlot<T> = OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<T>>>>;
+
+static SHOW_RX: RxSlot<()> = OnceLock::new();
+static TRAY_RX: RxSlot<TrayAction> = OnceLock::new();
 
 /// Window size and minimum size that fit a page in the given interface mode.
 fn window_limits(page: Page, ui_mode: UiMode) -> (iced::Size, iced::Size) {
@@ -242,6 +245,51 @@ impl ScxApp {
         .save();
     }
 
+    /// Applies a settings change, saves the settings, and needs no follow-up task.
+    fn set_and_save(&mut self, change: impl FnOnce(&mut Self)) -> Task<Message> {
+        change(self);
+        self.save_settings();
+        Task::none()
+    }
+
+    /// Makes the picker follow a new snapshot; returns a scheduler to reload modes for.
+    fn follow_snapshot(&mut self, snap: &AppSnapshot) -> Option<String> {
+        let mut refetch: Option<String> = None;
+        // A remembered scheduler may no longer be installed.
+        let stale = snap.connected
+            && !snap.supported_schedulers.is_empty()
+            && snap.current_scheduler != self.selected_scheduler
+            && !snap.supported_schedulers.contains(&self.selected_scheduler);
+        if self.selected_scheduler.is_empty() || stale {
+            if snap.is_running() {
+                self.selected_scheduler
+                    .clone_from(&snap.current_scheduler);
+            } else if let Some(first) = snap.supported_schedulers.first() {
+                self.selected_scheduler.clone_from(first);
+            }
+            self.selected_mode = snap.current_mode;
+            // The modes in this snapshot were loaded for a different selection.
+            if !self.selected_scheduler.is_empty() {
+                refetch = Some(self.selected_scheduler.clone());
+            }
+        } else if snap.connected
+            && snap.is_running()
+            && (snap.current_scheduler != self.snapshot.current_scheduler
+                || snap.current_mode != self.snapshot.current_mode)
+        {
+            // What is running changed (e.g. a switch made from the tray),
+            // so make the picker follow it. A snapshot where nothing
+            // changed leaves the user's own selection alone.
+            self.selected_mode = snap.current_mode;
+            if snap.current_scheduler != self.selected_scheduler {
+                self.selected_scheduler
+                    .clone_from(&snap.current_scheduler);
+                refetch = Some(self.selected_scheduler.clone());
+            }
+        }
+        refetch
+    }
+
     /// Opens the main window and records its id straight away.
     fn show_window(&mut self) -> Task<Message> {
         let (id, open_task) = open_main_window(Page::Main, self.ui_mode);
@@ -346,49 +394,18 @@ impl ScxApp {
                 None => self.show_window(),
             },
             Message::Quit => iced::exit(),
-            Message::SnapshotReceived(snap) => {
-                let mut refetch: Option<String> = None;
-                // A remembered scheduler may no longer be installed.
-                let stale = snap.connected
-                    && !snap.supported_schedulers.is_empty()
-                    && snap.current_scheduler != self.selected_scheduler
-                    && !snap.supported_schedulers.contains(&self.selected_scheduler);
-                if self.selected_scheduler.is_empty() || stale {
-                    if snap.is_running() {
-                        self.selected_scheduler
-                            .clone_from(&snap.current_scheduler);
-                    } else if let Some(first) = snap.supported_schedulers.first() {
-                        self.selected_scheduler.clone_from(first);
-                    }
-                    self.selected_mode = snap.current_mode;
-                    // The modes in this snapshot were loaded for a different selection.
-                    if !self.selected_scheduler.is_empty() {
-                        refetch = Some(self.selected_scheduler.clone());
-                    }
-                } else if snap.connected
-                    && snap.is_running()
-                    && (snap.current_scheduler != self.snapshot.current_scheduler
-                        || snap.current_mode != self.snapshot.current_mode)
-                {
-                    // What is running changed (e.g. a switch made from the tray),
-                    // so make the picker follow it. A snapshot where nothing
-                    // changed leaves the user's own selection alone.
-                    self.selected_mode = snap.current_mode;
-                    if snap.current_scheduler != self.selected_scheduler {
-                        self.selected_scheduler
-                            .clone_from(&snap.current_scheduler);
-                        refetch = Some(self.selected_scheduler.clone());
-                    }
+            Message::SnapshotReceived(mut snap) => {
+                // A failed fetch has no scheduler list; keep the last good one so the
+                // picker and tray menu don't go empty while the loader is unreachable.
+                if !snap.connected {
+                    snap.supported_schedulers = Arc::clone(&self.snapshot.supported_schedulers);
                 }
-
+                let refetch = self.follow_snapshot(&snap);
                 self.sync_tray(&snap);
                 self.snapshot = snap;
-                match refetch {
-                    // The modes and args in this snapshot belong to the old
-                    // selection, so load them for the new one.
-                    Some(sched) => fetch_task(Some(sched)),
-                    None => Task::none(),
-                }
+                // The modes and args in this snapshot belong to the old
+                // selection, so load them for the new one.
+                refetch.map_or_else(Task::none, |sched| fetch_task(Some(sched)))
             }
             Message::SysfsTick => {
                 self.snapshot.kernel_status = read_kernel_status();
@@ -399,21 +416,11 @@ impl ScxApp {
                 self.save_settings();
                 fetch_task(Some(sched))
             }
-            Message::ModeSelected(mode) => {
-                self.selected_mode = mode;
-                self.save_settings();
-                Task::none()
-            }
+            Message::ModeSelected(mode) => self.set_and_save(|s| s.selected_mode = mode),
             Message::ToggleCustomArgs(enabled) => {
-                self.use_custom_args = enabled;
-                self.save_settings();
-                Task::none()
+                self.set_and_save(|s| s.use_custom_args = enabled)
             }
-            Message::CustomArgsChanged(val) => {
-                self.custom_args_input = val;
-                self.save_settings();
-                Task::none()
-            }
+            Message::CustomArgsChanged(val) => self.set_and_save(|s| s.custom_args_input = val),
             Message::OpenSettings => self.change_view(|s| s.page = Page::Settings),
             Message::CloseSettings => self.change_view(|s| s.page = Page::Main),
             Message::UiModeSelected(mode) => self.change_view(|s| {
@@ -421,9 +428,7 @@ impl ScxApp {
                 s.save_settings();
             }),
             Message::ToggleMinimizeToTray(val) => {
-                self.minimize_to_tray = val;
-                self.save_settings();
-                Task::none()
+                self.set_and_save(|s| s.minimize_to_tray = val)
             }
             Message::StartClicked | Message::SwitchClicked => {
                 self.run_backend_cmd(self.launch_cmd())
@@ -458,13 +463,28 @@ impl ScxApp {
 
     /// The main page: status, scheduler controls and actions.
     fn main_view(&self) -> Element<'_, Message> {
+        let mut body = column![self.header_row(), rule::horizontal(1)]
+            .spacing(12)
+            .padding(16);
+        if self.ui_mode == UiMode::Advanced {
+            body = body.push(self.status_card());
+        }
+        body = body.push(self.control_card());
+        if let Some(banner) = self.error_banner() {
+            body = body.push(banner);
+        }
+        body.into()
+    }
+
+    /// Title row with the connection state and the Refresh / Settings buttons.
+    fn header_row(&self) -> Element<'_, Message> {
         let conn_label = if self.snapshot.connected {
             text("● org.scx.Loader Connected")
         } else {
             text("● D-Bus Disconnected")
         };
 
-        let header = row![
+        row![
             text("sched_ext Manager").size(20),
             iced::widget::Space::new().width(Length::Fill),
             conn_label,
@@ -472,9 +492,13 @@ impl ScxApp {
             button("Settings").on_press(Message::OpenSettings),
         ]
         .spacing(10)
-        .align_y(iced::Alignment::Center);
+        .align_y(iced::Alignment::Center)
+        .into()
+    }
 
-        let status_card = container(
+    /// The Live Status card (shown in Advanced mode).
+    fn status_card(&self) -> Element<'_, Message> {
+        container(
             column![
                 text("Live Status").size(15),
                 status_line("Loader Scheduler", &self.snapshot.current_scheduler),
@@ -486,9 +510,12 @@ impl ScxApp {
             .spacing(4),
         )
         .padding(12)
-        .width(Length::Fill);
+        .width(Length::Fill)
+        .into()
+    }
 
-        let advanced = self.ui_mode == UiMode::Advanced;
+    /// The Scheduler Control card: picker, mode or args, actions, resolved args.
+    fn control_card(&self) -> Element<'_, Message> {
         let has_selection = !self.selected_scheduler.is_empty();
         let selected_option = has_selection.then_some(&self.selected_scheduler);
 
@@ -499,34 +526,13 @@ impl ScxApp {
         )
         .placeholder("Select scheduler...");
 
-        let mode_row = SchedMode::ALL.iter().fold(row![].spacing(10), |acc, &mode| {
-            let configured = self.snapshot.configured_modes.contains(&mode);
-            let label = if configured {
-                format!("{} *", mode.label())
-            } else {
-                mode.label().to_string()
-            };
-            acc.push(radio(label, mode, Some(self.selected_mode), Message::ModeSelected))
-        });
-
         let args_or_mode: Element<'_, Message> = if self.use_custom_args {
             text_input("e.g. -k -c 0", &self.custom_args_input)
                 .on_input(Message::CustomArgsChanged)
                 .into()
         } else {
-            mode_row.into()
+            self.mode_radios()
         };
-
-        let is_running = self.snapshot.is_running();
-
-        let actions = row![
-            button("Start")
-                .on_press_maybe((has_selection && !is_running).then_some(Message::StartClicked)),
-            button("Apply")
-                .on_press_maybe((has_selection && is_running).then_some(Message::SwitchClicked)),
-            button("Stop").on_press_maybe(is_running.then_some(Message::StopClicked)),
-        ]
-        .spacing(8);
 
         let mut control_col = column![
             text("Scheduler Control").size(15),
@@ -537,11 +543,11 @@ impl ScxApp {
                 .label("Pass custom CLI arguments instead of profile mode")
                 .on_toggle(Message::ToggleCustomArgs),
             args_or_mode,
-            actions,
+            self.action_buttons(has_selection),
         ]
         .spacing(8);
 
-        if advanced && !self.snapshot.mode_args.is_empty() {
+        if self.ui_mode == UiMode::Advanced && !self.snapshot.mode_args.is_empty() {
             control_col = control_col.push(text("Resolved Mode Arguments:").size(13));
             for (mode, args) in &self.snapshot.mode_args {
                 let args_str = if args.is_empty() {
@@ -553,23 +559,49 @@ impl ScxApp {
             }
         }
 
-        let control_card = container(control_col).padding(12).width(Length::Fill);
+        container(control_col).padding(12).width(Length::Fill).into()
+    }
 
-        let mut body = column![header, rule::horizontal(1)].spacing(12).padding(16);
-        if advanced {
-            body = body.push(status_card);
-        }
-        body = body.push(control_card);
+    /// One radio button per mode, with a `*` on modes the loader has configured.
+    fn mode_radios(&self) -> Element<'_, Message> {
+        SchedMode::ALL
+            .iter()
+            .fold(row![].spacing(10), |acc, &mode| {
+                let configured = self.snapshot.configured_modes.contains(&mode);
+                let label = if configured {
+                    format!("{} *", mode.label())
+                } else {
+                    mode.label().to_string()
+                };
+                acc.push(radio(label, mode, Some(self.selected_mode), Message::ModeSelected))
+            })
+            .into()
+    }
 
-        if let Some(err) = self.action_error.as_ref().or(self.snapshot.error_banner.as_ref()) {
-            body = body.push(
-                container(text(format!("Error: {err}")))
-                    .padding(10)
-                    .width(Length::Fill),
-            );
-        }
+    /// The Start / Apply / Stop buttons, enabled to match what is running.
+    fn action_buttons(&self, has_selection: bool) -> Element<'_, Message> {
+        let is_running = self.snapshot.is_running();
 
-        body.into()
+        row![
+            button("Start")
+                .on_press_maybe((has_selection && !is_running).then_some(Message::StartClicked)),
+            button("Apply")
+                .on_press_maybe((has_selection && is_running).then_some(Message::SwitchClicked)),
+            button("Stop").on_press_maybe(is_running.then_some(Message::StopClicked)),
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    /// Error box shown when an action failed or the loader is unreachable.
+    fn error_banner(&self) -> Option<Element<'_, Message>> {
+        let err = self.action_error.as_ref().or(self.snapshot.error_banner.as_ref())?;
+        Some(
+            container(text(format!("Error: {err}")))
+                .padding(10)
+                .width(Length::Fill)
+                .into(),
+        )
     }
 
     /// The settings page: interface mode and tray behavior.
@@ -611,8 +643,14 @@ impl ScxApp {
         let dbus_sub = Subscription::run(|| {
             stream::channel(16, |output| dbus::run_listener(output, Message::RefreshRequested))
         });
-        let tray_sub = Subscription::run(|| stream::channel(16, run_tray_listener));
-        let show_sub = Subscription::run(|| stream::channel(16, run_show_listener));
+        let tray_sub = Subscription::run(|| {
+            stream::channel(16, |output| forward_channel(&TRAY_RX, output, tray_message))
+        });
+        let show_sub = Subscription::run(|| {
+            stream::channel(16, |output| {
+                forward_channel(&SHOW_RX, output, |()| Message::ShowWindow)
+            })
+        });
 
         let theme_sub = iced::system::theme_changes().map(Message::SystemThemeChanged);
 
@@ -620,37 +658,30 @@ impl ScxApp {
     }
 }
 
-/// Turns "show your window" requests from a second launch into messages.
-async fn run_show_listener(mut output: iced::futures::channel::mpsc::Sender<Message>) {
-    let Some(lock) = SHOW_RX.get() else {
-        return;
-    };
-    let maybe_rx = lock.lock().ok().and_then(|mut g| g.take());
-    if let Some(mut rx) = maybe_rx {
-        while rx.recv().await.is_some() {
-            if output.send(Message::ShowWindow).await.is_err() {
-                break;
-            }
-        }
+/// Maps a tray menu action to the message that carries it.
+fn tray_message(action: TrayAction) -> Message {
+    // D-Bus work is handed to `update()` so the listener never blocks on it
+    // and refreshes respect the scheduler currently selected in the UI.
+    match action {
+        TrayAction::ToggleWindow => Message::ToggleWindow,
+        TrayAction::Quit => Message::Quit,
+        TrayAction::Cmd(cmd) => Message::TrayCmd(cmd),
     }
 }
 
-/// Forwards tray menu actions to the app as messages.
-async fn run_tray_listener(mut output: iced::futures::channel::mpsc::Sender<Message>) {
-    let Some(lock) = TRAY_RX.get() else {
+/// Takes the receiver parked in `slot` and forwards each item to the app as a message.
+async fn forward_channel<T: Send + 'static>(
+    slot: &'static RxSlot<T>,
+    mut output: iced::futures::channel::mpsc::Sender<Message>,
+    to_message: fn(T) -> Message,
+) {
+    let Some(lock) = slot.get() else {
         return;
     };
     let maybe_rx = lock.lock().ok().and_then(|mut g| g.take());
     if let Some(mut rx) = maybe_rx {
-        while let Some(action) = rx.recv().await {
-            // D-Bus work is handed to `update()` so this loop never blocks on it
-            // and refreshes respect the scheduler currently selected in the UI.
-            let msg = match action {
-                TrayAction::ToggleWindow => Message::ToggleWindow,
-                TrayAction::Quit => Message::Quit,
-                TrayAction::Cmd(cmd) => Message::TrayCmd(cmd),
-            };
-            if output.send(msg).await.is_err() {
+        while let Some(item) = rx.recv().await {
+            if output.send(to_message(item)).await.is_err() {
                 break;
             }
         }

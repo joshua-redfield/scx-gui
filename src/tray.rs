@@ -1,5 +1,6 @@
 use crate::state::{
-    APP_NAME, BackendCmd, NO_SCHEDULER, SchedMode, TrayAction, is_scheduler_running, status_text,
+    APP_NAME, BackendCmd, NO_SCHEDULER, NO_SCHEDULER_TEXT, SchedMode, TrayAction, is_scheduler_running,
+    status_text,
 };
 use ksni::Icon;
 use ksni::menu::*;
@@ -140,6 +141,11 @@ impl ksni::Tray for ScxTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let active_sched = self.current_scheduler.clone();
         let has_active = self.has_active_scheduler();
+        let active_label = if has_active {
+            format!("Active: {active_sched}")
+        } else {
+            NO_SCHEDULER_TEXT.to_string()
+        };
 
         let mode_items: Vec<MenuItem<Self>> = SchedMode::ALL
             .iter()
@@ -186,7 +192,7 @@ impl ksni::Tray for ScxTray {
 
         vec![
             StandardItem {
-                label: format!("Active: {}", self.current_scheduler),
+                label: active_label,
                 enabled: false,
                 ..Default::default()
             }

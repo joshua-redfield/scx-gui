@@ -11,9 +11,16 @@ pub fn is_scheduler_running(name: &str) -> bool {
     !name.is_empty() && name != NO_SCHEDULER
 }
 
-/// Formats a scheduler and mode like "scx_cake (Gaming)".
+/// Text shown when no scheduler is running.
+pub const NO_SCHEDULER_TEXT: &str = "No scheduler running";
+
+/// Formats a scheduler and mode like "scx_cake (Gaming)", or a notice when none is running.
 pub fn status_text(scheduler: &str, mode: SchedMode) -> String {
-    format!("{scheduler} ({})", mode.label())
+    if is_scheduler_running(scheduler) {
+        format!("{scheduler} ({})", mode.label())
+    } else {
+        NO_SCHEDULER_TEXT.into()
+    }
 }
 
 /// How much detail the main window shows.

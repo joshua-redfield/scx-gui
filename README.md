@@ -56,7 +56,7 @@ Closing the window hides it to the tray when **Keep running in system tray when 
 | `src/kernel.rs` | Reads sched_ext status from `/sys/kernel/sched_ext` |
 | `src/tray.rs` | System tray icon, tooltip, and menu |
 | `src/state.rs` | Shared types: scheduler modes, app snapshot, and backend commands |
-| `src/settings.rs` | Widgets remmeber previous states and settings page |
+| `src/settings.rs` | Window elements save previous states and a settings page |
 
 ## License
 
