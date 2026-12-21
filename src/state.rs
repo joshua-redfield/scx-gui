@@ -14,12 +14,23 @@ pub fn is_scheduler_running(name: &str) -> bool {
 /// Text shown when no scheduler is running.
 pub const NO_SCHEDULER_TEXT: &str = "No scheduler running";
 
-/// Formats a scheduler and mode like "scx_cake (Gaming)", or a notice when none is running.
-pub fn status_text(scheduler: &str, mode: SchedMode) -> String {
-    if is_scheduler_running(scheduler) {
+/// Formats the running scheduler with its mode or "custom args", or a notice when none is running.
+pub fn status_text(scheduler: &str, mode: SchedMode, args: &[String]) -> String {
+    if !is_scheduler_running(scheduler) {
+        NO_SCHEDULER_TEXT.into()
+    } else if args.is_empty() {
         format!("{scheduler} ({})", mode.label())
     } else {
-        NO_SCHEDULER_TEXT.into()
+        format!("{scheduler} (custom args)")
+    }
+}
+
+/// Describes how the running scheduler was configured: its mode, or the arguments it was given.
+pub fn mode_text(mode: SchedMode, args: &[String]) -> String {
+    if args.is_empty() {
+        mode.label().into()
+    } else {
+        format!("Custom ({})", args.join(" "))
     }
 }
 
@@ -118,6 +129,11 @@ pub struct AppSnapshot {
     pub error_banner: Option<String>,
     pub current_scheduler: String,
     pub current_mode: SchedMode,
+    /// Arguments the running scheduler was started with; empty when it runs a preset mode.
+    pub current_args: Vec<String>,
+    /// Default scheduler from the loader's config file, or "unknown" when none is set.
+    pub default_scheduler: String,
+    pub default_mode: SchedMode,
     pub supported_schedulers: Arc<Vec<String>>,
     pub configured_modes: Vec<SchedMode>,
     pub mode_args: Vec<(SchedMode, Vec<String>)>,
@@ -129,6 +145,11 @@ impl AppSnapshot {
     pub fn is_running(&self) -> bool {
         is_scheduler_running(&self.current_scheduler)
     }
+
+    /// Whether the loader's config file names a default scheduler.
+    pub fn has_default(&self) -> bool {
+        is_scheduler_running(&self.default_scheduler)
+    }
 }
 
 impl Default for AppSnapshot {
@@ -139,6 +160,9 @@ impl Default for AppSnapshot {
             error_banner: None,
             current_scheduler: NO_SCHEDULER.into(),
             current_mode: SchedMode::Auto,
+            current_args: Vec::new(),
+            default_scheduler: NO_SCHEDULER.into(),
+            default_mode: SchedMode::Auto,
             supported_schedulers: Arc::new(Vec::new()),
             configured_modes: vec![SchedMode::Auto],
             mode_args: Vec::new(),
@@ -154,6 +178,10 @@ pub enum BackendCmd {
     Switch { scheduler: String, mode: SchedMode },
     SwitchWithArgs { scheduler: String, args: Vec<String> },
     Stop,
+    /// Stop the running scheduler and start it again as it was.
+    Restart,
+    /// Load the scheduler and mode set as the default in the loader's config.
+    RestoreDefault,
 }
 
 impl BackendCmd {

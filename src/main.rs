@@ -15,7 +15,7 @@ use iced::{Element, Length, Subscription, Task, Theme, daemon, stream, window};
 use kernel::read_kernel_status;
 use ksni::TrayMethods;
 use settings::Settings;
-use state::{AppSnapshot, BackendCmd, SchedMode, TrayAction, UiMode, status_text};
+use state::{AppSnapshot, BackendCmd, SchedMode, TrayAction, UiMode, mode_text, status_text};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -118,6 +118,8 @@ enum Message {
     StartClicked,
     SwitchClicked,
     StopClicked,
+    RestartClicked,
+    DefaultClicked,
     RefreshClicked,
     RefreshRequested,
     TrayCmd(BackendCmd),
@@ -229,7 +231,11 @@ impl ScxApp {
     fn title(&self, _id: window::Id) -> String {
         format!(
             "scx-gui — {}",
-            status_text(&self.snapshot.current_scheduler, self.snapshot.current_mode)
+            status_text(
+                &self.snapshot.current_scheduler,
+                self.snapshot.current_mode,
+                &self.snapshot.current_args
+            )
         )
     }
 
@@ -365,6 +371,9 @@ impl ScxApp {
         if let Some(handle) = handle_opt {
             let sched = snap.current_scheduler.clone();
             let mode = snap.current_mode;
+            let args = snap.current_args.clone();
+            let default_sched = snap.default_scheduler.clone();
+            let default_mode = snap.default_mode;
             let supported = Arc::clone(&snap.supported_schedulers);
             tokio::spawn(async move {
                 handle
@@ -376,6 +385,9 @@ impl ScxApp {
                         t.synced_seq = seq;
                         t.current_scheduler.clone_from(&sched);
                         t.current_mode = mode;
+                        t.current_args.clone_from(&args);
+                        t.default_scheduler.clone_from(&default_sched);
+                        t.default_mode = default_mode;
                         t.supported_schedulers = (*supported).clone();
                     })
                     .await;
@@ -444,6 +456,10 @@ impl ScxApp {
                     snap.current_scheduler
                         .clone_from(&self.snapshot.current_scheduler);
                     snap.current_mode = self.snapshot.current_mode;
+                    snap.current_args.clone_from(&self.snapshot.current_args);
+                    snap.default_scheduler
+                        .clone_from(&self.snapshot.default_scheduler);
+                    snap.default_mode = self.snapshot.default_mode;
                 }
                 let refetch = self.follow_snapshot(&snap);
                 self.sync_tray(&snap, seq);
@@ -494,6 +510,8 @@ impl ScxApp {
                 self.run_backend_cmd(self.launch_cmd())
             }
             Message::StopClicked => self.run_backend_cmd(BackendCmd::Stop),
+            Message::RestartClicked => self.run_backend_cmd(BackendCmd::Restart),
+            Message::DefaultClicked => self.run_backend_cmd(BackendCmd::RestoreDefault),
             Message::TrayCmd(cmd) => self.run_backend_cmd(cmd),
             Message::RefreshClicked | Message::RefreshRequested => {
                 fetch_task(self.inspected_scheduler())
@@ -568,7 +586,10 @@ impl ScxApp {
                         "none"
                     },
                 ),
-                status_line("Loader Mode", self.snapshot.current_mode.label()),
+                status_line(
+                    "Loader Mode",
+                    mode_text(self.snapshot.current_mode, &self.snapshot.current_args),
+                ),
                 status_line("Kernel State", &self.snapshot.kernel_status.state),
                 status_line("Kernel Root Ops", &self.snapshot.kernel_status.root_ops),
                 status_line("Switch All", self.snapshot.kernel_status.switch_all),
@@ -657,21 +678,29 @@ impl ScxApp {
             .into()
     }
 
-    /// The Start / Apply / Stop buttons, enabled to match what is running.
+    /// The Start / Apply / Stop / Restart buttons, plus Default when the loader has one.
     fn action_buttons(&self, has_selection: bool) -> Element<'_, Message> {
         let is_running = self.snapshot.is_running();
         // Start and Apply need a scheduler, and args too when custom args are on.
         let can_launch = has_selection && !self.args_missing();
 
-        row![
+        let mut buttons = row![
             button("Start")
                 .on_press_maybe((can_launch && !is_running).then_some(Message::StartClicked)),
             button("Apply")
                 .on_press_maybe((can_launch && is_running).then_some(Message::SwitchClicked)),
             button("Stop").on_press_maybe(is_running.then_some(Message::StopClicked)),
+            button("Restart").on_press_maybe(is_running.then_some(Message::RestartClicked)),
         ]
-        .spacing(8)
-        .into()
+        .spacing(8);
+        // Hidden unless the loader's config names a default scheduler.
+        if self.snapshot.has_default() {
+            buttons = buttons.push(
+                button("Default")
+                    .on_press_maybe(self.snapshot.connected.then_some(Message::DefaultClicked)),
+            );
+        }
+        buttons.into()
     }
 
     /// The current error: a failed action, or the loader being unreachable.

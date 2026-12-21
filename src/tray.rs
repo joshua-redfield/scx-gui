@@ -9,6 +9,11 @@ use tokio::sync::mpsc::UnboundedSender;
 pub struct ScxTray {
     pub current_scheduler: String,
     pub current_mode: SchedMode,
+    /// Arguments the running scheduler was started with; empty for a preset mode.
+    pub current_args: Vec<String>,
+    /// Default scheduler from the loader's config, or "unknown" when none is set.
+    pub default_scheduler: String,
+    pub default_mode: SchedMode,
     pub supported_schedulers: Vec<String>,
     /// Number of the newest snapshot applied to this tray; older ones are ignored.
     pub synced_seq: u64,
@@ -31,6 +36,9 @@ impl ScxTray {
         Self {
             current_scheduler: NO_SCHEDULER.into(),
             current_mode: SchedMode::Auto,
+            current_args: Vec::new(),
+            default_scheduler: NO_SCHEDULER.into(),
+            default_mode: SchedMode::Auto,
             supported_schedulers: Vec::new(),
             synced_seq: 0,
             action_tx,
@@ -40,6 +48,11 @@ impl ScxTray {
     /// Whether a scheduler is currently running.
     fn has_active_scheduler(&self) -> bool {
         is_scheduler_running(&self.current_scheduler)
+    }
+
+    /// Whether the loader's config names a default scheduler.
+    fn has_default(&self) -> bool {
+        is_scheduler_running(&self.default_scheduler)
     }
 
     /// Sends an action to the app.
@@ -130,7 +143,7 @@ impl ksni::Tray for ScxTray {
         // changes to it); relying on the title fallback can leave it stale.
         ksni::ToolTip {
             title: APP_NAME.into(),
-            description: status_text(&self.current_scheduler, self.current_mode),
+            description: status_text(&self.current_scheduler, self.current_mode, &self.current_args),
             ..Default::default()
         }
     }
@@ -156,7 +169,7 @@ impl ksni::Tray for ScxTray {
                 let sched_clone = active_sched.clone();
                 CheckmarkItem {
                     label: mode.label().into(),
-                    checked: has_active && self.current_mode == mode,
+                    checked: has_active && self.current_args.is_empty() && self.current_mode == mode,
                     enabled: has_active,
                     activate: Box::new(move |this: &mut Self| {
                         this.send(TrayAction::Cmd(BackendCmd::Switch {
@@ -193,7 +206,7 @@ impl ksni::Tray for ScxTray {
             })
             .collect();
 
-        vec![
+        let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
                 label: active_label,
                 enabled: false,
@@ -222,6 +235,36 @@ impl ksni::Tray for ScxTray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: "Restart Scheduler".into(),
+                enabled: has_active,
+                activate: Box::new(|this: &mut Self| {
+                    this.send(TrayAction::Cmd(BackendCmd::Restart));
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ];
+
+        // Only offered when the loader's config actually names a default.
+        if self.has_default() {
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "Load Default: {} ({})",
+                        self.default_scheduler,
+                        self.default_mode.label()
+                    ),
+                    activate: Box::new(|this: &mut Self| {
+                        this.send(TrayAction::Cmd(BackendCmd::RestoreDefault));
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        items.extend([
             MenuItem::Separator,
             StandardItem {
                 label: "Show / Hide Window".into(),
@@ -240,6 +283,7 @@ impl ksni::Tray for ScxTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
 }

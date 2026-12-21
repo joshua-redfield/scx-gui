@@ -23,6 +23,10 @@ pub trait ScxLoader {
     async fn switch_scheduler_with_args(&self, scx_name: &str, scx_args: &[String]) -> Result<()>;
     /// Stops the running scheduler.
     async fn stop_scheduler(&self) -> Result<()>;
+    /// Stops the running scheduler and starts it again with its original mode or arguments.
+    async fn restart_scheduler(&self) -> Result<()>;
+    /// Loads the default scheduler and mode from the loader's config file.
+    async fn restore_default(&self) -> Result<()>;
 
     /// Lists the modes the loader has configured for a scheduler.
     async fn scheduler_modes(&self, scx_name: &str) -> Result<Vec<u32>>;
@@ -37,9 +41,21 @@ pub trait ScxLoader {
     #[zbus(property)]
     fn scheduler_mode(&self) -> Result<u32>;
 
+    /// Arguments of the running scheduler; empty when it runs a preset mode.
+    #[zbus(property)]
+    fn current_scheduler_args(&self) -> Result<Vec<String>>;
+
     /// Schedulers the loader is able to run.
     #[zbus(property)]
     fn supported_schedulers(&self) -> Result<Vec<String>>;
+
+    /// Default scheduler from the config file, or "unknown" when none is set.
+    #[zbus(property)]
+    fn default_scheduler(&self) -> Result<String>;
+
+    /// Default mode from the config file.
+    #[zbus(property)]
+    fn default_mode(&self) -> Result<u32>;
 }
 
 /// One system-bus connection shared by every D-Bus call, instead of a new
@@ -94,11 +110,13 @@ where
     let proxy = loader_proxy().await?;
     let mut sched_stream = proxy.receive_current_scheduler_changed().await;
     let mut mode_stream = proxy.receive_scheduler_mode_changed().await;
+    let mut args_stream = proxy.receive_current_scheduler_args_changed().await;
 
     loop {
         tokio::select! {
             ev = sched_stream.next() => if ev.is_none() { return Ok(true); },
             ev = mode_stream.next() => if ev.is_none() { return Ok(true); },
+            ev = args_stream.next() => if ev.is_none() { return Ok(true); },
         }
 
         // A scheduler switch emits both signals back to back. Wait briefly and
@@ -106,6 +124,7 @@ where
         tokio::time::sleep(Duration::from_millis(100)).await;
         while sched_stream.next().now_or_never().flatten().is_some() {}
         while mode_stream.next().now_or_never().flatten().is_some() {}
+        while args_stream.next().now_or_never().flatten().is_some() {}
 
         if output.send(msg.clone()).await.is_err() {
             return Ok(false);
@@ -136,6 +155,8 @@ async fn run_cmd(cmd: BackendCmd) -> Result<()> {
             proxy.switch_scheduler_with_args(&scheduler, &args).await
         }
         BackendCmd::Stop => proxy.stop_scheduler().await,
+        BackendCmd::Restart => proxy.restart_scheduler().await,
+        BackendCmd::RestoreDefault => proxy.restore_default().await,
     }
 }
 
@@ -158,6 +179,8 @@ pub async fn fetch_snapshot(inspected_sched: Option<&str>) -> AppSnapshot {
         snap.error_banner = Some(msg);
         return snap;
     }
+
+    read_extra_state(&proxy, &mut snap).await;
 
     // Inspect the scheduler picked in the UI, else the one that is running.
     let running_sched = snap.is_running().then(|| snap.current_scheduler.clone());
@@ -203,6 +226,24 @@ async fn read_loader_state(
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
             Err(format!("scx_loader unavailable: {e}"))
         }
+    }
+}
+
+/// Fills in the running scheduler's arguments and the configured default; older loaders lack these, so errors are ignored.
+async fn read_extra_state(proxy: &ScxLoaderProxy<'_>, snap: &mut AppSnapshot) {
+    let (args, default_sched, default_mode) = tokio::join!(
+        proxy.current_scheduler_args(),
+        proxy.default_scheduler(),
+        proxy.default_mode(),
+    );
+    if let Ok(args) = args {
+        snap.current_args = args;
+    }
+    if let Ok(sched) = default_sched {
+        snap.default_scheduler = sched;
+    }
+    if let Ok(mode) = default_mode {
+        snap.default_mode = SchedMode::from_u32(mode);
     }
 }
 
