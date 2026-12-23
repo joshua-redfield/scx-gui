@@ -1,10 +1,14 @@
-use crate::kernel::read_kernel_status;
-use crate::state::{AppSnapshot, BackendCmd, SchedMode};
+use crate::kernel::{governor_is_performance, read_kernel_status};
+use crate::state::{AppSnapshot, BackendCmd, SchedMode, TriggerAvailability};
 use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedSender;
+use zbus::fdo::DBusProxy;
+use zbus::names::BusName;
+use zbus::zvariant::OwnedValue;
 use zbus::{Connection, Result, interface, proxy};
 
 #[proxy(
@@ -57,6 +61,42 @@ pub trait ScxLoader {
     #[zbus(property)]
     fn default_mode(&self) -> Result<u32>;
 }
+
+#[proxy(
+    interface = "com.feralinteractive.GameMode",
+    default_service = "com.feralinteractive.GameMode",
+    default_path = "/com/feralinteractive/GameMode"
+)]
+trait GameMode {
+    /// Number of clients (games) currently registered with GameMode.
+    #[zbus(property)]
+    fn client_count(&self) -> Result<i32>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.UPower.PowerProfiles",
+    default_service = "org.freedesktop.UPower.PowerProfiles",
+    default_path = "/org/freedesktop/UPower/PowerProfiles"
+)]
+trait PowerProfiles {
+    /// Name of the active profile, such as "performance".
+    #[zbus(property)]
+    fn active_profile(&self) -> Result<String>;
+
+    /// The profiles this machine offers, each a dictionary with a "Profile" name.
+    #[zbus(property)]
+    fn profiles(&self) -> Result<Vec<HashMap<String, OwnedValue>>>;
+}
+
+/// Session-bus name of the GameMode daemon.
+const GAMEMODE_NAME: &str = "com.feralinteractive.GameMode";
+
+/// Power-profiles-daemon bus name and object path (the interface has the same name as the bus):
+/// the current ones first, then the ones used before version 0.20.
+const PPD_SERVICES: [(&str, &str); 2] = [
+    ("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles"),
+    ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles"),
+];
 
 /// One system-bus connection shared by every D-Bus call, instead of a new
 /// connection (socket + auth handshake) per call.
@@ -261,6 +301,218 @@ async fn read_mode_info(proxy: &ScxLoaderProxy<'_>, target: &str, snap: &mut App
             .into_iter()
             .map(|(m, a)| (SchedMode::from_u32(m), a))
             .collect();
+    }
+}
+
+/// Checks which auto-enable triggers this system can provide, without starting any service.
+pub async fn probe_triggers() -> TriggerAvailability {
+    let (gamemode, power_profile) = tokio::join!(probe_gamemode(), probe_power_profile());
+    TriggerAvailability {
+        gamemode: gamemode.unwrap_or(false),
+        power_profile: power_profile.unwrap_or(false),
+        governor: governor_is_performance().is_some(),
+    }
+}
+
+/// Whether GameMode is running or installed (its bus name is owned or activatable).
+async fn probe_gamemode() -> Result<bool> {
+    let conn = Connection::session().await?;
+    let dbus = DBusProxy::new(&conn).await?;
+    if dbus.name_has_owner(BusName::try_from(GAMEMODE_NAME)?).await? {
+        return Ok(true);
+    }
+    let activatable = dbus.list_activatable_names().await?;
+    Ok(activatable.iter().any(|n| n.as_str() == GAMEMODE_NAME))
+}
+
+/// Whether power-profiles-daemon is running and offers a "performance" profile.
+async fn probe_power_profile() -> Result<bool> {
+    let conn = system_bus().await?;
+    let dbus = DBusProxy::new(&conn).await?;
+    match power_profiles_proxy(&conn, &dbus).await? {
+        Some(proxy) => Ok(offers_performance(&proxy).await),
+        None => Ok(false),
+    }
+}
+
+/// Returns a proxy for whichever power-profiles-daemon name is currently running, if any.
+async fn power_profiles_proxy(
+    conn: &Connection,
+    dbus: &DBusProxy<'_>,
+) -> Result<Option<PowerProfilesProxy<'static>>> {
+    for (name, path) in PPD_SERVICES {
+        if dbus.name_has_owner(BusName::try_from(name)?).await? {
+            let proxy = PowerProfilesProxy::builder(conn)
+                .destination(name)?
+                .path(path)?
+                .interface(name)?
+                .build()
+                .await?;
+            return Ok(Some(proxy));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the daemon lists a "performance" profile (not every machine has one).
+async fn offers_performance(proxy: &PowerProfilesProxy<'_>) -> bool {
+    proxy.profiles().await.is_ok_and(|profiles| {
+        profiles.iter().any(|p| {
+            p.get("Profile")
+                .and_then(|v| v.downcast_ref::<&str>().ok())
+                == Some("performance")
+        })
+    })
+}
+
+/// Sends `value` unless it repeats the last one sent; `false` means the receiver is gone.
+async fn emit<M, S>(
+    output: &mut S,
+    to_msg: fn(bool) -> M,
+    last: &mut Option<bool>,
+    value: bool,
+) -> bool
+where
+    S: Sink<M> + Unpin,
+{
+    if *last == Some(value) {
+        return true;
+    }
+    *last = Some(value);
+    output.send(to_msg(value)).await.is_ok()
+}
+
+/// Reports whether GameMode has any active clients, reconnecting if the bus drops.
+pub async fn watch_gamemode<M, S>(mut output: S, to_msg: fn(bool) -> M)
+where
+    S: Sink<M> + Unpin,
+{
+    loop {
+        // `Ok(false)` means the receiving side is gone: stop for good.
+        if let Ok(false) = gamemode_session(&mut output, to_msg).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Runs one connect-and-watch session of the GameMode trigger; `Ok(false)` means the receiver is gone.
+async fn gamemode_session<M, S>(output: &mut S, to_msg: fn(bool) -> M) -> Result<bool>
+where
+    S: Sink<M> + Unpin,
+{
+    let conn = Connection::session().await?;
+    let dbus = DBusProxy::new(&conn).await?;
+    let name = BusName::try_from(GAMEMODE_NAME)?;
+    // Only a running daemon is queried, so merely watching never starts GameMode.
+    let mut owner_changes = dbus
+        .receive_name_owner_changed_with_args(&[(0, GAMEMODE_NAME)])
+        .await?;
+    let mut last = None;
+
+    loop {
+        if !dbus.name_has_owner(name.clone()).await? {
+            if !emit(output, to_msg, &mut last, false).await {
+                return Ok(false);
+            }
+            if owner_changes.next().await.is_none() {
+                return Ok(true);
+            }
+            continue;
+        }
+
+        let proxy = GameModeProxy::new(&conn).await?;
+        let mut changes = proxy.receive_client_count_changed().await;
+        let count = proxy.client_count().await.unwrap_or(0);
+        if !emit(output, to_msg, &mut last, count > 0).await {
+            return Ok(false);
+        }
+        loop {
+            tokio::select! {
+                ev = changes.next() => {
+                    let Some(ev) = ev else { return Ok(true); };
+                    let count = ev.get().await.unwrap_or(0);
+                    if !emit(output, to_msg, &mut last, count > 0).await {
+                        return Ok(false);
+                    }
+                }
+                ev = owner_changes.next() => {
+                    if ev.is_none() {
+                        return Ok(true);
+                    }
+                    // The daemon started, stopped or changed hands: look again.
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Reports whether the active power profile is "performance", reconnecting if the bus drops.
+pub async fn watch_power_profile<M, S>(mut output: S, to_msg: fn(bool) -> M)
+where
+    S: Sink<M> + Unpin,
+{
+    loop {
+        // `Ok(false)` means the receiving side is gone: stop for good.
+        if let Ok(false) = power_profile_session(&mut output, to_msg).await {
+            return;
+        }
+        reset_bus().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Runs one connect-and-watch session of the power-profile trigger; `Ok(false)` means the receiver is gone.
+async fn power_profile_session<M, S>(output: &mut S, to_msg: fn(bool) -> M) -> Result<bool>
+where
+    S: Sink<M> + Unpin,
+{
+    let conn = system_bus().await?;
+    let dbus = DBusProxy::new(&conn).await?;
+    // Either daemon name may appear or vanish; watch both without starting the daemon.
+    let current = dbus
+        .receive_name_owner_changed_with_args(&[(0, PPD_SERVICES[0].0)])
+        .await?;
+    let legacy = dbus
+        .receive_name_owner_changed_with_args(&[(0, PPD_SERVICES[1].0)])
+        .await?;
+    let mut owner_changes = futures_util::stream::select(current, legacy);
+    let mut last = None;
+
+    loop {
+        let Some(proxy) = power_profiles_proxy(&conn, &dbus).await? else {
+            if !emit(output, to_msg, &mut last, false).await {
+                return Ok(false);
+            }
+            if owner_changes.next().await.is_none() {
+                return Ok(true);
+            }
+            continue;
+        };
+
+        let mut changes = proxy.receive_active_profile_changed().await;
+        let profile = proxy.active_profile().await.unwrap_or_default();
+        if !emit(output, to_msg, &mut last, profile == "performance").await {
+            return Ok(false);
+        }
+        loop {
+            tokio::select! {
+                ev = changes.next() => {
+                    let Some(ev) = ev else { return Ok(true); };
+                    let profile = ev.get().await.unwrap_or_default();
+                    if !emit(output, to_msg, &mut last, profile == "performance").await {
+                        return Ok(false);
+                    }
+                }
+                ev = owner_changes.next() => {
+                    if ev.is_none() {
+                        return Ok(true);
+                    }
+                    break;
+                }
+            }
+        }
     }
 }
 

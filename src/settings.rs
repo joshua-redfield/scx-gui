@@ -1,6 +1,6 @@
 //! Settings remembered between runs, stored as a small `key=value` file.
 
-use crate::state::{SchedMode, UiMode};
+use crate::state::{AutoTrigger, SchedMode, UiMode};
 use std::{env, fs, path::PathBuf};
 
 /// The user's choices that persist across launches.
@@ -11,6 +11,11 @@ pub struct Settings {
     pub mode: SchedMode,
     pub use_custom_args: bool,
     pub custom_args: String,
+    pub auto_trigger: AutoTrigger,
+    pub auto_scheduler: String,
+    pub auto_mode: SchedMode,
+    pub auto_use_args: bool,
+    pub auto_args: String,
 }
 
 impl Default for Settings {
@@ -23,17 +28,62 @@ impl Default for Settings {
             mode: SchedMode::Auto,
             use_custom_args: false,
             custom_args: String::new(),
+            auto_trigger: AutoTrigger::Off,
+            auto_scheduler: String::new(),
+            auto_mode: SchedMode::Auto,
+            auto_use_args: false,
+            auto_args: String::new(),
         }
     }
 }
 
-/// Location of the settings file (`$XDG_CONFIG_HOME` or `~/.config`, then `scx-gui/`).
-fn config_path() -> Option<PathBuf> {
-    let base = env::var_os("XDG_CONFIG_HOME")
+/// The user's config directory (`$XDG_CONFIG_HOME` or `~/.config`).
+fn config_base() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("scx-gui").join("settings.conf"))
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
+/// Location of the settings file (the config directory, then `scx-gui/`).
+fn config_path() -> Option<PathBuf> {
+    Some(config_base()?.join("scx-gui").join("settings.conf"))
+}
+
+/// Location of the start-at-login entry in the config directory's `autostart/` folder.
+fn autostart_path() -> Option<PathBuf> {
+    Some(config_base()?.join("autostart").join("scx-gui.desktop"))
+}
+
+/// Whether the app is set to start at login.
+pub fn autostart_enabled() -> bool {
+    autostart_path().is_some_and(|p| p.exists())
+}
+
+/// Adds or removes the start-at-login entry; the app then starts hidden in the tray.
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    let path = autostart_path().ok_or("no config directory found")?;
+    if !enabled {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_string_lossy();
+    // Characters that need escaping in an `Exec` line are rare in paths, so refuse them.
+    if exe.chars().any(|c| matches!(c, '"' | '`' | '$' | '\\' | '%' | '\n')) {
+        return Err("the program path has characters an autostart entry can't hold".into());
+    }
+    let exec = if exe.contains(' ') { format!("\"{exe}\"") } else { exe.to_string() };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=scx-gui\nComment=sched_ext scheduler manager\nExec={exec} --minimized\nTerminal=false\n"
+    );
+    fs::write(path, entry).map_err(|e| e.to_string())
 }
 
 impl Settings {
@@ -65,6 +115,17 @@ impl Settings {
                     s.use_custom_args = value.parse().unwrap_or(s.use_custom_args);
                 }
                 "custom_args" => s.custom_args = value.to_string(),
+                "auto_trigger" => {
+                    s.auto_trigger = AutoTrigger::from_key(value).unwrap_or(s.auto_trigger);
+                }
+                "auto_scheduler" => s.auto_scheduler = value.to_string(),
+                "auto_mode" => {
+                    s.auto_mode = value.parse().map(SchedMode::from_u32).unwrap_or(s.auto_mode);
+                }
+                "auto_use_args" => {
+                    s.auto_use_args = value.parse().unwrap_or(s.auto_use_args);
+                }
+                "auto_args" => s.auto_args = value.to_string(),
                 _ => {}
             }
         }
@@ -80,13 +141,19 @@ impl Settings {
             let _ = fs::create_dir_all(dir);
         }
         let contents = format!(
-            "minimize_to_tray={}\nui_mode={}\nscheduler={}\nmode={}\nuse_custom_args={}\ncustom_args={}\n",
+            "minimize_to_tray={}\nui_mode={}\nscheduler={}\nmode={}\nuse_custom_args={}\ncustom_args={}\n\
+             auto_trigger={}\nauto_scheduler={}\nauto_mode={}\nauto_use_args={}\nauto_args={}\n",
             self.minimize_to_tray,
             self.ui_mode.label(),
             self.scheduler,
             self.mode as u32,
             self.use_custom_args,
             self.custom_args.replace(['\n', '\r'], " "),
+            self.auto_trigger.key(),
+            self.auto_scheduler,
+            self.auto_mode as u32,
+            self.auto_use_args,
+            self.auto_args.replace(['\n', '\r'], " "),
         );
         let _ = fs::write(path, contents);
     }

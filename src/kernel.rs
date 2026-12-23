@@ -31,3 +31,26 @@ pub fn read_kernel_status() -> KernelExtStatus {
         switch_all,
     }
 }
+
+/// Whether every CPU that has cpufreq uses the "performance" governor; `None` without cpufreq.
+pub fn governor_is_performance() -> Option<bool> {
+    let mut seen = false;
+    for entry in fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let name = entry.file_name();
+        let is_cpu = name
+            .to_string_lossy()
+            .strip_prefix("cpu")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !is_cpu {
+            continue;
+        }
+        let Ok(governor) = fs::read_to_string(entry.path().join("cpufreq/scaling_governor")) else {
+            continue;
+        };
+        seen = true;
+        if governor.trim() != "performance" {
+            return Some(false);
+        }
+    }
+    seen.then_some(true)
+}

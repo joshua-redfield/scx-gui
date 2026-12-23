@@ -34,6 +34,71 @@ pub fn mode_text(mode: SchedMode, args: &[String]) -> String {
     }
 }
 
+/// What switches the auto-enabled scheduler on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoTrigger {
+    Off,
+    GameMode,
+    PowerProfile,
+    Governor,
+}
+
+impl AutoTrigger {
+    pub const ALL: [Self; 4] = [Self::Off, Self::GameMode, Self::PowerProfile, Self::Governor];
+
+    /// Name shown in the picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::GameMode => "GameMode is active",
+            Self::PowerProfile => "Power profile is Performance",
+            Self::Governor => "CPU governor is performance",
+        }
+    }
+
+    /// Short name stored in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::GameMode => "gamemode",
+            Self::PowerProfile => "power_profile",
+            Self::Governor => "governor",
+        }
+    }
+
+    /// Finds the trigger matching a saved key.
+    pub fn from_key(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == value)
+    }
+}
+
+impl std::fmt::Display for AutoTrigger {
+    /// Displays the trigger by its label.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Which auto-enable triggers this system can provide.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TriggerAvailability {
+    pub gamemode: bool,
+    pub power_profile: bool,
+    pub governor: bool,
+}
+
+impl TriggerAvailability {
+    /// Whether `trigger` can work on this system (Off always can).
+    pub fn has(&self, trigger: AutoTrigger) -> bool {
+        match trigger {
+            AutoTrigger::Off => true,
+            AutoTrigger::GameMode => self.gamemode,
+            AutoTrigger::PowerProfile => self.power_profile,
+            AutoTrigger::Governor => self.governor,
+        }
+    }
+}
+
 /// How much detail the main window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiMode {
