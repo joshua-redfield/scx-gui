@@ -1,0 +1,580 @@
+mod auto;
+mod subscriptions;
+mod ui;
+mod windowing;
+
+
+use crate::dbus::{Instance, claim_instance, execute_cmd, fetch_snapshot, probe_triggers};
+use crate::kernel::{governor_is_performance, read_kernel_status};
+use crate::settings::{Settings, autostart_enabled, set_autostart};
+use crate::state::{
+    AppSnapshot, AutoTrigger, BackendCmd, SchedMode, TrayAction, TriggerAvailability, UiMode,
+    status_text,
+};
+use crate::tray::ScxTray;
+use auto::AutoSession;
+use iced::theme::Mode;
+use iced::widget::text_editor;
+use iced::{Task, Theme, daemon, window};
+use ksni::TrayMethods;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use subscriptions::{SHOW_RX, TRAY_RX};
+use tokio::sync::mpsc as tokio_mpsc;
+use windowing::open_main_window;
+
+/// Counts fetches as they start, so results can be told apart by age.
+static FETCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Set when the app is launched with `--minimized` (as the start-at-login entry does).
+static START_MINIMIZED: AtomicBool = AtomicBool::new(false);
+
+/// Loads a fresh snapshot, with modes/args for `inspected` (or the running scheduler).
+fn fetch_task(inspected: Option<String>) -> Task<Message> {
+    Task::perform(
+        async move {
+            // Numbered when it starts: a later-started fetch always outranks an earlier one.
+            let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            (seq, fetch_snapshot(inspected.as_deref()).await)
+        },
+        |(seq, snap)| Message::SnapshotReceived(seq, snap),
+    )
+}
+
+/// Starts the iced daemon.
+pub fn run() -> iced::Result {
+    START_MINIMIZED.store(std::env::args().any(|a| a == "--minimized"), Ordering::Relaxed);
+
+    // Only one copy runs: a second launch asks the first to show its window, then exits.
+    let (show_tx, show_rx) = tokio_mpsc::unbounded_channel::<()>();
+    let _instance = match claim_instance(show_tx) {
+        Ok(Instance::Primary(conn)) => Some(conn),
+        Ok(Instance::AlreadyRunning) => return Ok(()),
+        // No usable session bus: run anyway, just without the single-instance check.
+        Err(_) => None,
+    };
+    let _ = SHOW_RX.set(Mutex::new(Some(show_rx)));
+
+    daemon(ScxApp::new, ScxApp::update, ScxApp::view)
+        .title(ScxApp::title)
+        .subscription(ScxApp::subscription)
+        .theme(ScxApp::theme)
+        .run()
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    TrayReady(bool),
+    WindowClosed(window::Id),
+    ToggleWindow,
+    ShowWindow,
+    Quit,
+    SnapshotReceived(u64, AppSnapshot),
+    SysfsTick,
+    SchedulerSelected(String),
+    ModeSelected(SchedMode),
+    ToggleCustomArgs(bool),
+    CustomArgsChanged(String),
+    ToggleMinimizeToTray(bool),
+    OpenSettings,
+    CloseSettings,
+    /// Open the Error page with the current error.
+    OpenError,
+    /// Return from the Error page to the main page.
+    CloseError,
+    /// A cursor or selection action in the read-only error text box.
+    ErrorEditorAction(text_editor::Action),
+    /// Copy the full error text to the clipboard.
+    CopyError,
+    UiModeSelected(UiMode),
+    StartClicked,
+    SwitchClicked,
+    StopClicked,
+    RestartClicked,
+    DefaultClicked,
+    RefreshClicked,
+    RefreshRequested,
+    TrayCmd(BackendCmd),
+    ActionDone(Result<(), String>),
+    SystemThemeChanged(Mode),
+    /// The system's available auto-enable triggers were checked.
+    TriggersProbed(TriggerAvailability),
+    AutoTriggerSelected(AutoTrigger),
+    AutoSchedulerSelected(String),
+    AutoModeSelected(SchedMode),
+    AutoToggleArgs(bool),
+    AutoArgsChanged(String),
+    /// The selected trigger turned on (`true`) or off (`false`).
+    TriggerChanged(bool),
+    /// Time to re-read the CPU governor.
+    GovernorTick,
+    ToggleAutostart(bool),
+}
+
+/// Which page the window is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Main,
+    Settings,
+    Error,
+}
+
+/// Splits an arguments string into separate arguments.
+fn split_args(input: &str) -> Vec<String> {
+    input.split_whitespace().map(ToString::to_string).collect()
+}
+
+struct ScxApp {
+    main_window: Option<window::Id>,
+    snapshot: AppSnapshot,
+    /// Number of the newest fetch applied so far; older results are dropped.
+    applied_fetch: u64,
+    selected_scheduler: String,
+    selected_mode: SchedMode,
+    use_custom_args: bool,
+    custom_args_input: String,
+    minimize_to_tray: bool,
+    ui_mode: UiMode,
+    page: Page,
+    tray_handle: Arc<Mutex<Option<ksni::Handle<ScxTray>>>>,
+    system_mode: Mode,
+    action_error: Option<String>,
+    /// Read-only text of the error shown on the Error page.
+    error_content: text_editor::Content,
+    tray_ok: bool,
+    auto_trigger: AutoTrigger,
+    auto_scheduler: String,
+    auto_mode: SchedMode,
+    auto_use_args: bool,
+    auto_args_input: String,
+    /// Whether the selected trigger is on; `None` until its watcher first reports.
+    trigger_state: Option<bool>,
+    /// Previous governor reading; a change must show up twice before it counts.
+    governor_last: Option<bool>,
+    /// Set while auto-enable has taken over from what was running.
+    auto_session: Option<AutoSession>,
+    /// Which triggers this system can provide.
+    triggers: TriggerAvailability,
+    /// Whether the start-at-login entry exists.
+    autostart: bool,
+    /// Why the start-at-login entry could not be changed, if it could not.
+    autostart_error: Option<String>,
+}
+
+impl ScxApp {
+    /// Builds the initial state and starts the tray, snapshot and theme tasks.
+    fn new() -> (Self, Task<Message>) {
+        let settings = Settings::load();
+
+        let (tray_tx, tray_rx) = tokio_mpsc::unbounded_channel::<TrayAction>();
+        let _ = TRAY_RX.set(Mutex::new(Some(tray_rx)));
+
+        let tray_handle = Arc::new(Mutex::new(None));
+
+        // Started with --minimized (at login): stay in the tray, no window.
+        let (main_window, open_task) = if START_MINIMIZED.load(Ordering::Relaxed) {
+            (None, Task::none())
+        } else {
+            let (id, task) = open_main_window(Page::Main, settings.ui_mode);
+            (Some(id), task)
+        };
+
+        let handle_slot = Arc::clone(&tray_handle);
+        let init_tray = Task::perform(
+            async move {
+                let Ok(handle) = ScxTray::new(tray_tx).spawn().await else {
+                    return false;
+                };
+                match handle_slot.lock() {
+                    Ok(mut guard) => {
+                        *guard = Some(handle);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            },
+            Message::TrayReady,
+        );
+
+        // Load modes/args for the remembered scheduler right away, if there is one.
+        let init_snap = fetch_task((!settings.scheduler.is_empty()).then(|| settings.scheduler.clone()));
+
+        let app = Self {
+            main_window,
+            snapshot: AppSnapshot {
+                kernel_status: read_kernel_status(),
+                ..Default::default()
+            },
+            applied_fetch: 0,
+            selected_scheduler: settings.scheduler,
+            selected_mode: settings.mode,
+            use_custom_args: settings.use_custom_args,
+            custom_args_input: settings.custom_args,
+            minimize_to_tray: settings.minimize_to_tray,
+            ui_mode: settings.ui_mode,
+            page: Page::Main,
+            tray_handle,
+            system_mode: Mode::None,
+            action_error: None,
+            error_content: text_editor::Content::new(),
+            tray_ok: true,
+            auto_trigger: settings.auto_trigger,
+            auto_scheduler: settings.auto_scheduler,
+            auto_mode: settings.auto_mode,
+            auto_use_args: settings.auto_use_args,
+            auto_args_input: settings.auto_args,
+            trigger_state: None,
+            governor_last: None,
+            auto_session: None,
+            triggers: TriggerAvailability::default(),
+            autostart: autostart_enabled(),
+            autostart_error: None,
+        };
+
+        (
+            app,
+            Task::batch([
+                open_task,
+                init_tray,
+                init_snap,
+                Task::perform(probe_triggers(), Message::TriggersProbed),
+                iced::system::theme().map(Message::SystemThemeChanged),
+            ]),
+        )
+    }
+
+    /// Picks the light or dark theme from the system mode.
+    fn theme(&self, _id: window::Id) -> Theme {
+        match self.system_mode {
+            Mode::Dark => Theme::Dark,
+            _ => Theme::Light,
+        }
+    }
+
+    /// Window title showing the running scheduler and mode.
+    fn title(&self, _id: window::Id) -> String {
+        format!(
+            "scx-gui — {}",
+            status_text(
+                &self.snapshot.current_scheduler,
+                self.snapshot.current_mode,
+                &self.snapshot.current_args
+            )
+        )
+    }
+
+    /// Splits the custom-args text into separate arguments.
+    fn parse_args(&self) -> Vec<String> {
+        split_args(&self.custom_args_input)
+    }
+
+    /// Whether custom args are enabled but still blank, which would launch with no flags.
+    fn args_missing(&self) -> bool {
+        self.use_custom_args && self.custom_args_input.trim().is_empty()
+    }
+
+    /// Start or switch to the selected scheduler, with custom args if enabled.
+    fn launch_cmd(&self) -> BackendCmd {
+        let running = self.snapshot.is_running();
+        let scheduler = self.selected_scheduler.clone();
+        if self.use_custom_args {
+            BackendCmd::launch_with_args(running, scheduler, self.parse_args())
+        } else {
+            BackendCmd::launch(running, scheduler, self.selected_mode)
+        }
+    }
+
+    /// Scheduler whose modes and args should be loaded (the picked one, if any).
+    fn inspected_scheduler(&self) -> Option<String> {
+        (!self.selected_scheduler.is_empty()).then(|| self.selected_scheduler.clone())
+    }
+
+    /// Writes the current settings to disk.
+    fn save_settings(&self) {
+        Settings {
+            minimize_to_tray: self.minimize_to_tray,
+            ui_mode: self.ui_mode,
+            scheduler: self.selected_scheduler.clone(),
+            mode: self.selected_mode,
+            use_custom_args: self.use_custom_args,
+            custom_args: self.custom_args_input.clone(),
+            auto_trigger: self.auto_trigger,
+            auto_scheduler: self.auto_scheduler.clone(),
+            auto_mode: self.auto_mode,
+            auto_use_args: self.auto_use_args,
+            auto_args: self.auto_args_input.clone(),
+        }
+        .save();
+    }
+
+    /// Applies a settings change, saves the settings, and needs no follow-up task.
+    fn set_and_save(&mut self, change: impl FnOnce(&mut Self)) -> Task<Message> {
+        change(self);
+        self.save_settings();
+        Task::none()
+    }
+
+    /// Makes the picker follow a new snapshot; returns a scheduler to reload modes for.
+    fn follow_snapshot(&mut self, snap: &AppSnapshot) -> Option<String> {
+        let mut refetch: Option<String> = None;
+        // A remembered scheduler may no longer be installed.
+        let stale = snap.connected
+            && !snap.supported_schedulers.is_empty()
+            && snap.current_scheduler != self.selected_scheduler
+            && !snap.supported_schedulers.contains(&self.selected_scheduler);
+        if self.selected_scheduler.is_empty() || stale {
+            if snap.is_running() {
+                self.selected_scheduler
+                    .clone_from(&snap.current_scheduler);
+            } else if let Some(first) = snap.supported_schedulers.first() {
+                self.selected_scheduler.clone_from(first);
+            }
+            self.selected_mode = snap.current_mode;
+            // The modes in this snapshot were loaded for a different selection.
+            if !self.selected_scheduler.is_empty() {
+                refetch = Some(self.selected_scheduler.clone());
+            }
+        } else if snap.connected
+            && snap.is_running()
+            && (snap.current_scheduler != self.snapshot.current_scheduler
+                || snap.current_mode != self.snapshot.current_mode)
+        {
+            // What is running changed (e.g. a switch made from the tray),
+            // so make the picker follow it. A snapshot where nothing
+            // changed leaves the user's own selection alone.
+            self.selected_mode = snap.current_mode;
+            if snap.current_scheduler != self.selected_scheduler {
+                self.selected_scheduler
+                    .clone_from(&snap.current_scheduler);
+                refetch = Some(self.selected_scheduler.clone());
+            }
+        }
+        refetch
+    }
+
+    /// Pushes a snapshot to the tray; `seq` is its fetch number, so late updates are ignored.
+    fn sync_tray(&self, snap: &AppSnapshot, seq: u64) {
+        let handle_opt = self.tray_handle.lock().ok().and_then(|g| g.clone());
+        if let Some(handle) = handle_opt {
+            let sched = snap.current_scheduler.clone();
+            let mode = snap.current_mode;
+            let args = snap.current_args.clone();
+            let default_sched = snap.default_scheduler.clone();
+            let default_mode = snap.default_mode;
+            let supported = Arc::clone(&snap.supported_schedulers);
+            tokio::spawn(async move {
+                handle
+                    .update(move |t| {
+                        // Updates are spawned separately and can arrive out of order.
+                        if seq < t.synced_seq {
+                            return;
+                        }
+                        t.synced_seq = seq;
+                        t.current_scheduler.clone_from(&sched);
+                        t.current_mode = mode;
+                        t.current_args.clone_from(&args);
+                        t.default_scheduler.clone_from(&default_sched);
+                        t.default_mode = default_mode;
+                        t.supported_schedulers = (*supported).clone();
+                    })
+                    .await;
+            });
+        }
+    }
+
+    /// Runs a command, then refreshes the snapshot.
+    fn run_backend_cmd(&self, cmd: BackendCmd) -> Task<Message> {
+        let inspected = self.inspected_scheduler();
+
+        Task::perform(
+            async move { execute_cmd(cmd).await },
+            Message::ActionDone,
+        )
+        .chain(fetch_task(inspected))
+    }
+
+    /// Handles every message and returns any follow-up task.
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TrayReady(ok) => {
+                self.tray_ok = ok;
+                // The first snapshot may have arrived before the tray existed.
+                self.sync_tray(&self.snapshot, self.applied_fetch);
+                // Started hidden but there is no tray to bring the window back: show it.
+                if !ok && self.main_window.is_none() {
+                    self.show_window()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::WindowClosed(id) => {
+                // A tray "Hide" clears `main_window` before the close event
+                // arrives, so only a close the user made (window still tracked)
+                // can quit the app.
+                if self.main_window == Some(id) {
+                    self.main_window = None;
+                    if !self.minimize_to_tray || !self.tray_ok {
+                        return iced::exit();
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleWindow => {
+                if let Some(id) = self.main_window {
+                    self.main_window = None;
+                    window::close(id)
+                } else {
+                    self.show_window()
+                }
+            }
+            Message::ShowWindow => match self.main_window {
+                // Already open: restore it if minimized and bring it to the front.
+                Some(id) => window::minimize(id, false).chain(window::gain_focus(id)),
+                None => self.show_window(),
+            },
+            Message::Quit => iced::exit(),
+            Message::SnapshotReceived(seq, mut snap) => {
+                // A fetch that started earlier can finish later; never let it
+                // overwrite a newer result.
+                if seq < self.applied_fetch {
+                    return Task::none();
+                }
+                self.applied_fetch = seq;
+                // A failed fetch has no scheduler state. Keep the last known list and
+                // running scheduler and mode, so the picker, title and tray don't
+                // claim nothing is running just because the loader is unreachable.
+                if !snap.connected {
+                    snap.supported_schedulers = Arc::clone(&self.snapshot.supported_schedulers);
+                    snap.current_scheduler
+                        .clone_from(&self.snapshot.current_scheduler);
+                    snap.current_mode = self.snapshot.current_mode;
+                    snap.current_args.clone_from(&self.snapshot.current_args);
+                    snap.default_scheduler
+                        .clone_from(&self.snapshot.default_scheduler);
+                    snap.default_mode = self.snapshot.default_mode;
+                }
+                let refetch = self.follow_snapshot(&snap);
+                self.sync_tray(&snap, seq);
+                self.snapshot = snap;
+                let reconcile = self.reconcile_auto();
+                // The modes and args in this snapshot belong to the old
+                // selection, so load them for the new one.
+                let reload = refetch.map_or_else(Task::none, |sched| fetch_task(Some(sched)));
+                Task::batch([reload, reconcile])
+            }
+            Message::SysfsTick => {
+                self.snapshot.kernel_status = read_kernel_status();
+                Task::none()
+            }
+            Message::SchedulerSelected(sched) => {
+                self.selected_scheduler.clone_from(&sched);
+                self.save_settings();
+                fetch_task(Some(sched))
+            }
+            Message::ModeSelected(mode) => self.set_and_save(|s| s.selected_mode = mode),
+            Message::ToggleCustomArgs(enabled) => {
+                self.set_and_save(|s| s.use_custom_args = enabled)
+            }
+            Message::CustomArgsChanged(val) => self.set_and_save(|s| s.custom_args_input = val),
+            Message::OpenSettings => {
+                // Re-check what is installed, so a newly added trigger shows up.
+                let probe = Task::perform(probe_triggers(), Message::TriggersProbed);
+                Task::batch([self.change_view(|s| s.page = Page::Settings), probe])
+            }
+            Message::CloseSettings => self.change_view(|s| s.page = Page::Main),
+            Message::OpenError => {
+                // Show a copy taken now, so the text can't change while it is being read.
+                let err = self.current_error().unwrap_or_default().to_owned();
+                self.error_content = text_editor::Content::with_text(&err);
+                self.change_view(|s| s.page = Page::Error)
+            }
+            Message::CloseError => self.change_view(|s| s.page = Page::Main),
+            Message::ErrorEditorAction(action) => {
+                // Read-only: allow selecting and scrolling, but not editing.
+                if !action.is_edit() {
+                    self.error_content.perform(action);
+                }
+                Task::none()
+            }
+            Message::CopyError => iced::clipboard::write(self.error_content.text()),
+            Message::UiModeSelected(mode) => self.change_view(|s| {
+                s.ui_mode = mode;
+                s.save_settings();
+            }),
+            Message::ToggleMinimizeToTray(val) => {
+                self.set_and_save(|s| s.minimize_to_tray = val)
+            }
+            Message::StartClicked | Message::SwitchClicked => {
+                self.run_backend_cmd(self.launch_cmd())
+            }
+            Message::StopClicked => self.run_backend_cmd(BackendCmd::Stop),
+            Message::RestartClicked => self.run_backend_cmd(BackendCmd::Restart),
+            Message::DefaultClicked => self.run_backend_cmd(BackendCmd::RestoreDefault),
+            Message::TrayCmd(cmd) => self.run_backend_cmd(cmd),
+            Message::RefreshClicked | Message::RefreshRequested => {
+                fetch_task(self.inspected_scheduler())
+            }
+            Message::ActionDone(res) => {
+                self.action_error = res.err();
+                Task::none()
+            }
+            Message::TriggersProbed(found) => {
+                self.triggers = found;
+                Task::none()
+            }
+            Message::AutoTriggerSelected(trigger) => {
+                self.auto_trigger = trigger;
+                // The new trigger has not reported yet; hold until it does.
+                self.trigger_state = None;
+                self.governor_last = None;
+                // First use: start from what the main window has selected.
+                if trigger != AutoTrigger::Off && self.auto_scheduler.is_empty() {
+                    self.auto_scheduler.clone_from(&self.selected_scheduler);
+                    self.auto_mode = self.selected_mode;
+                    self.auto_use_args = self.use_custom_args;
+                    self.auto_args_input.clone_from(&self.custom_args_input);
+                }
+                self.save_settings();
+                self.reconcile_auto()
+            }
+            Message::AutoSchedulerSelected(sched) => self.set_and_save(|s| s.auto_scheduler = sched),
+            Message::AutoModeSelected(mode) => self.set_and_save(|s| s.auto_mode = mode),
+            Message::AutoToggleArgs(on) => self.set_and_save(|s| s.auto_use_args = on),
+            Message::AutoArgsChanged(val) => self.set_and_save(|s| s.auto_args_input = val),
+            Message::TriggerChanged(active) => {
+                self.trigger_state = Some(active);
+                self.reconcile_auto()
+            }
+            Message::GovernorTick => {
+                let now = governor_is_performance().unwrap_or(false);
+                // Only act on a reading that matches the one before it.
+                let steady = self.governor_last == Some(now);
+                self.governor_last = Some(now);
+                if steady && self.trigger_state != Some(now) {
+                    self.trigger_state = Some(now);
+                    self.reconcile_auto()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleAutostart(on) => {
+                match set_autostart(on) {
+                    Ok(()) => {
+                        self.autostart = on;
+                        self.autostart_error = None;
+                    }
+                    Err(e) => self.autostart_error = Some(format!("Could not change autostart: {e}")),
+                }
+                Task::none()
+            }
+            Message::SystemThemeChanged(mode) => {
+                // iced reports Mode::None when a freshly opened window has no theme.
+                // That isn't a real preference change, so keep the last known mode.
+                if mode != Mode::None {
+                    self.system_mode = mode;
+                }
+                Task::none()
+            }
+        }
+    }
+}

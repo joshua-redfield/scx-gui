@@ -73,7 +73,12 @@ The status line under the options shows whether the trigger is on. The CPU gover
 
 | File | Purpose |
 | --- | --- |
-| `src/main.rs` | iced application: window, state, update logic, and subscriptions |
+| `src/main.rs` | Entry point: declares the modules and starts the app |
+| `src/app/mod.rs` | iced application: state, messages, startup, and update logic |
+| `src/app/ui.rs` | Views: the main window, error page, and settings page |
+| `src/app/auto.rs` | Auto-enable: starts the chosen scheduler while a trigger is on and restores the previous one |
+| `src/app/windowing.rs` | Window sizes, opening, and page changes |
+| `src/app/subscriptions.rs` | Background event sources: timers, D-Bus listener, tray, theme, and auto-enable triggers |
 | `src/dbus.rs` | `org.scx.Loader` proxy, shared system-bus connection, change listener, snapshot fetching, and the GameMode and power profile watchers for auto-enable |
 | `src/kernel.rs` | Reads sched_ext status from `/sys/kernel/sched_ext` and the CPU governor |
 | `src/tray.rs` | System tray icon, tooltip, and menu |
