@@ -2,13 +2,9 @@
 
 A small desktop app for managing [sched_ext](https://docs.kernel.org/scheduler/sched-ext.html) CPU schedulers on Linux. It talks to the `scx_loader` D-Bus service, so you can start, switch, and stop schedulers from a window or straight from the system tray.
 
-**Minimal mode:**
-
-![scx-gui minimal](assets/min.png)
-
-**Advanced mode:**
-
-![scx-gui minimal](assets/adv.png)
+Minimal Mode               |  Advanced Mode            |  Settings
+:-------------------------:|:-------------------------:|:-------------------------:
+![scx-gui minimal](assets/min.png) |  ![scx-gui minimal](assets/adv.png) | ![scx-gui settings](assets/set.png)
 
 Built with Rust, [iced](https://iced.rs), [zbus](https://github.com/z-galaxy/zbus), and [ksni](https://github.com/iovxw/ksni).
 
@@ -18,13 +14,14 @@ Built with Rust, [iced](https://iced.rs), [zbus](https://github.com/z-galaxy/zbu
 - **Restart**: stops the running scheduler and starts it again with the same mode or arguments it was started with. Disabled when nothing is running.
 - **Default**: loads the default scheduler and mode set in the `scx_loader` config file. The button only appears when the config names a default.
 - **Profile modes**: Auto, Gaming, PowerSave, LowLatency, and Server. Modes marked with `*` are configured for the selected scheduler, and the resolved arguments for each mode are listed in the window.
-- **Custom CLI arguments**: pass your own arguments to a scheduler instead of a profile mode. While a scheduler runs with custom arguments, the window title and tray tooltip say so, and Live Status lists the arguments.
+- **Custom CLI arguments**: pass your own arguments to a scheduler instead of a profile mode. Quote a value that contains spaces, as in `--name "my value"`; variables and `~` are not expanded. While a scheduler runs with custom arguments, the window title and tray tooltip say so, and Live Status lists the arguments.
 - **Live status**: shows the loader's current scheduler and mode (or the custom arguments it was started with), plus kernel state from `/sys/kernel/sched_ext` (state, root ops, switch-all).
 - **System tray**: a tray icon that turns green while a scheduler is running. The menu lets you pick a scheduler, change the mode, stop or restart the scheduler, load the configured default, show or hide the window, and quit.
-- **Stays in sync**: changes made elsewhere (the tray, `scxctl`, another client) are picked up automatically through D-Bus property signals. If the bus or the service goes away, the app reconnects on its own.
+- **Stays in sync**: changes made elsewhere (the tray, `scxctl`, another client) are picked up automatically through D-Bus property signals. If the bus or the service goes away, the app shows it as disconnected and reconnects when it returns, without restarting a loader you stopped. **Refresh** starts it again.
+- **One command at a time**: the action buttons are disabled while a command runs. A request made from the tray meanwhile runs afterwards, and only the latest one is kept.
 - **Follows your system theme**: light or dark, matching the desktop.
 - **Optional background mode**: closing the window can keep the app running in the tray (on by default, toggled in the window).
-- **Auto-enable**: switches to a scheduler you choose while a trigger is on, and puts back what was running when it ends. The trigger can be **GameMode is active**, **Power profile is Performance** (through power-profiles-daemon), or **CPU governor is performance** (for systems without either). Only the triggers your system can provide are listed. For the scheduler you pick a profile mode or custom arguments. If you switch schedulers yourself while auto-enable is on, it leaves your choice alone when the trigger ends. It only works while the app is running, so pair it with the tray and start at login.
+- **Auto-enable**: switches to a scheduler you choose while a trigger is on, and puts back what was running when it ends. The trigger can be **GameMode is active**, **Power profile is Performance** (through power-profiles-daemon), or **CPU governor is performance** (for systems without either). Only the triggers your system can provide are listed. For the scheduler you pick a profile mode or custom arguments. If you switch schedulers yourself while auto-enable is on, it leaves your choice alone when the trigger ends. Quitting the app also puts back what was running (logging out, shutting down, or killing the app does not). It only works while the app is running, so pair it with the tray and start at login.
 - **Start at login**: an option that adds a login entry so the app starts hidden in the system tray (it launches with `--minimized`).
 - **Settings**: window and app settings are saved between runs. The Settings window holds the interface mode (Minimal or Advanced), the tray behavior, start at login, and the auto-enable options.
 
@@ -87,4 +84,4 @@ The status line under the options shows whether the trigger is on. The CPU gover
 
 ## License
 
-Released under the [MIT License](LICENSE.md).
+Released under the [MIT License](LICENSE).

@@ -1,7 +1,7 @@
 //! Auto-enable: starts a chosen scheduler while a trigger is on and puts the old one back.
 
-use super::{Message, ScxApp, split_args};
-use crate::state::{AutoTrigger, BackendCmd, SchedMode};
+use super::{Message, ScxApp};
+use crate::state::{AutoTrigger, BackendCmd, SchedMode, split_args};
 use iced::Task;
 
 /// What was running before auto-enable took over, so it can be put back.
@@ -37,7 +37,7 @@ impl ScxApp {
         }
         let running = self.snapshot.is_running();
         if self.auto_use_args {
-            let args = split_args(&self.auto_args_input);
+            let args = split_args(&self.auto_args_input).unwrap_or_default();
             (!args.is_empty())
                 .then(|| BackendCmd::launch_with_args(running, self.auto_scheduler.clone(), args))
         } else {
@@ -77,8 +77,26 @@ impl ScxApp {
         }
     }
 
+    /// Ends any auto-enable and returns the command that undoes it, if one is needed.
+    pub(super) fn end_auto_session(&mut self) -> Option<BackendCmd> {
+        let session = self.auto_session.take()?;
+        // With the loader gone there is nothing to undo, and a call would start it again.
+        // If the user switched schedulers meanwhile, leave their choice alone.
+        if !self.snapshot.connected
+            || !self.running_is(&session.scheduler, session.mode, session.use_args)
+        {
+            return None;
+        }
+        self.restore_cmd(session.previous)
+    }
+
     /// Starts or ends an auto-enable to match the trigger, once both it and the loader have been read.
     pub(super) fn reconcile_auto(&mut self) -> Task<Message> {
+        // While a command runs the snapshot is out of date, so this is called again after it.
+        // While quitting, a trigger that is still on must not undo the restore.
+        if self.busy || self.quitting {
+            return Task::none();
+        }
         let Some(wanted) = self.trigger_wanted() else {
             return Task::none();
         };
@@ -106,17 +124,9 @@ impl ScxApp {
                 });
                 if already { Task::none() } else { self.run_backend_cmd(cmd) }
             }
-            (false, true) => {
-                let Some(session) = self.auto_session.take() else {
-                    return Task::none();
-                };
-                // If the user switched schedulers meanwhile, leave their choice alone.
-                if !self.running_is(&session.scheduler, session.mode, session.use_args) {
-                    return Task::none();
-                }
-                self.restore_cmd(session.previous)
-                    .map_or_else(Task::none, |cmd| self.run_backend_cmd(cmd))
-            }
+            (false, true) => self
+                .end_auto_session()
+                .map_or_else(Task::none, |cmd| self.run_backend_cmd(cmd)),
             _ => Task::none(),
         }
     }
@@ -137,6 +147,9 @@ impl ScxApp {
         }
         if self.auto_use_args && self.auto_args_input.trim().is_empty() {
             return "Enter the custom arguments to use.".into();
+        }
+        if self.auto_use_args && split_args(&self.auto_args_input).is_none() {
+            return "Close the quote in the custom arguments.".into();
         }
         match (self.trigger_state, &self.auto_session) {
             (None, _) => "Checking the trigger...".into(),

@@ -1,7 +1,7 @@
 //! The views: main window, error page, and settings page.
 
 use super::{Message, Page, ScxApp};
-use crate::state::{AutoTrigger, SchedMode, UiMode, mode_text};
+use crate::state::{AutoTrigger, SchedMode, UiMode, join_args, mode_text, split_args};
 use iced::widget::{
     button, checkbox, column, container, pick_list, radio, row, rule, text, text_editor,
     text_input,
@@ -109,6 +109,10 @@ impl ScxApp {
         let mut actions = row![self.action_buttons(has_selection)]
             .spacing(12)
             .align_y(iced::Alignment::Center);
+        // Shares the button row, so the window needs no extra height.
+        if self.use_custom_args && split_args(&self.custom_args_input).is_none() {
+            actions = actions.push(text("Unclosed quote").size(13));
+        }
         if self.current_error().is_some() {
             actions = actions.push(
                 button("View error")
@@ -136,7 +140,7 @@ impl ScxApp {
                 let args_str = if args.is_empty() {
                     "(default)".to_string()
                 } else {
-                    args.join(" ")
+                    join_args(args)
                 };
                 control_col = control_col.push(text(format!("  {}: {}", mode.label(), args_str)));
             }
@@ -164,23 +168,26 @@ impl ScxApp {
     /// The Start / Apply / Stop / Restart buttons, plus Default when the loader has one.
     fn action_buttons(&self, has_selection: bool) -> Element<'_, Message> {
         let is_running = self.snapshot.is_running();
+        let can_control = is_running && !self.busy;
         // Start and Apply need a scheduler, and args too when custom args are on.
-        let can_launch = has_selection && !self.args_missing();
+        let can_launch = has_selection && !self.args_missing() && !self.busy;
 
         let mut buttons = row![
             button("Start")
                 .on_press_maybe((can_launch && !is_running).then_some(Message::StartClicked)),
             button("Apply")
                 .on_press_maybe((can_launch && is_running).then_some(Message::SwitchClicked)),
-            button("Stop").on_press_maybe(is_running.then_some(Message::StopClicked)),
-            button("Restart").on_press_maybe(is_running.then_some(Message::RestartClicked)),
+            button("Stop").on_press_maybe(can_control.then_some(Message::StopClicked)),
+            button("Restart").on_press_maybe(can_control.then_some(Message::RestartClicked)),
         ]
         .spacing(8);
         // Hidden unless the loader's config names a default scheduler.
         if self.snapshot.has_default() {
             buttons = buttons.push(
                 button("Default")
-                    .on_press_maybe(self.snapshot.connected.then_some(Message::DefaultClicked)),
+                    .on_press_maybe(
+                        (self.snapshot.connected && !self.busy).then_some(Message::DefaultClicked),
+                    ),
             );
         }
         buttons.into()

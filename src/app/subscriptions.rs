@@ -27,7 +27,7 @@ impl ScxApp {
         };
         let window_sub = window::close_events().map(Message::WindowClosed);
         let dbus_sub = Subscription::run(|| {
-            stream::channel(16, |output| dbus::run_listener(output, Message::RefreshRequested))
+            stream::channel(16, |output| dbus::run_listener(output, Message::LoaderChanged))
         });
         let tray_sub = Subscription::run(|| {
             stream::channel(16, |output| forward_channel(&TRAY_RX, output, tray_message))

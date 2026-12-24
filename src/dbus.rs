@@ -124,50 +124,97 @@ async fn loader_proxy() -> Result<ScxLoaderProxy<'static>> {
     ScxLoaderProxy::new(&conn).await
 }
 
-/// Watches the loader for changes and sends `msg` once per burst, reconnecting if it drops.
-pub async fn run_listener<M, S>(mut output: S, msg: M)
+/// Well-known bus name of scx_loader.
+const LOADER_NAME: &str = "org.scx.Loader";
+
+/// Watches the loader, sending `to_msg(true)` to refresh and `to_msg(false)` when it stops.
+pub async fn run_listener<M, S>(mut output: S, to_msg: fn(bool) -> M)
 where
-    M: Clone,
     S: Sink<M> + Unpin,
 {
+    // Kept across reconnects, so a loader that vanished meanwhile is still reported.
+    let mut present = false;
     loop {
         // `Ok(false)` means the receiving side is gone: stop for good.
-        if let Ok(false) = listen_once(&mut output, &msg).await {
+        if let Ok(false) = listen_once(&mut output, to_msg, &mut present).await {
             return;
         }
-        // Bus unavailable or the property streams ended: reconnect and retry.
+        // Bus unavailable or a stream ended: reconnect and retry.
         reset_bus().await;
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
 /// Runs one connect-and-watch session; `Ok(false)` means the receiver is gone.
-async fn listen_once<M, S>(output: &mut S, msg: &M) -> Result<bool>
+async fn listen_once<M, S>(
+    output: &mut S,
+    to_msg: fn(bool) -> M,
+    present: &mut bool,
+) -> Result<bool>
 where
-    M: Clone,
     S: Sink<M> + Unpin,
 {
-    let proxy = loader_proxy().await?;
-    let mut sched_stream = proxy.receive_current_scheduler_changed().await;
-    let mut mode_stream = proxy.receive_scheduler_mode_changed().await;
-    let mut args_stream = proxy.receive_current_scheduler_args_changed().await;
+    let conn = system_bus().await?;
+    let dbus = DBusProxy::new(&conn).await?;
+    let name = BusName::try_from(LOADER_NAME)?;
+    // Subscribed before the first check, so no change can slip in between.
+    let mut owner_changes = dbus
+        .receive_name_owner_changed_with_args(&[(0, LOADER_NAME)])
+        .await?;
 
     loop {
-        tokio::select! {
-            ev = sched_stream.next() => if ev.is_none() { return Ok(true); },
-            ev = mode_stream.next() => if ev.is_none() { return Ok(true); },
-            ev = args_stream.next() => if ev.is_none() { return Ok(true); },
+        // Reading a property would start a stopped loader (it is bus-activatable),
+        // so only subscribe to it while something owns its name.
+        if !dbus.name_has_owner(name.clone()).await? {
+            if std::mem::take(present) && output.send(to_msg(false)).await.is_err() {
+                return Ok(false);
+            }
+            if owner_changes.next().await.is_none() {
+                return Ok(true);
+            }
+            continue;
         }
 
-        // A scheduler switch emits both signals back to back. Wait briefly and
-        // drain whatever piled up so it results in a single refresh.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        while sched_stream.next().now_or_never().flatten().is_some() {}
-        while mode_stream.next().now_or_never().flatten().is_some() {}
-        while args_stream.next().now_or_never().flatten().is_some() {}
-
-        if output.send(msg.clone()).await.is_err() {
+        let proxy = ScxLoaderProxy::new(&conn).await?;
+        let mut sched_stream = proxy.receive_current_scheduler_changed().await;
+        let mut mode_stream = proxy.receive_scheduler_mode_changed().await;
+        let mut args_stream = proxy.receive_current_scheduler_args_changed().await;
+        *present = true;
+        // Catch up on whatever changed while nothing was being watched.
+        if output.send(to_msg(true)).await.is_err() {
             return Ok(false);
+        }
+
+        loop {
+            tokio::select! {
+                // Checked first, so a stopping loader is noticed before its last signals.
+                biased;
+                ev = owner_changes.next() => {
+                    if ev.is_none() {
+                        return Ok(true);
+                    }
+                    // The loader started, stopped or restarted: look again.
+                    break;
+                }
+                ev = sched_stream.next() => if ev.is_none() { return Ok(true); },
+                ev = mode_stream.next() => if ev.is_none() { return Ok(true); },
+                ev = args_stream.next() => if ev.is_none() { return Ok(true); },
+            }
+
+            // A scheduler switch emits several signals back to back. Wait briefly and
+            // drain whatever piled up so it results in a single refresh.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            while sched_stream.next().now_or_never().flatten().is_some() {}
+            while mode_stream.next().now_or_never().flatten().is_some() {}
+            while args_stream.next().now_or_never().flatten().is_some() {}
+
+            // Refreshing now would start the loader again if it has just stopped.
+            if !dbus.name_has_owner(name.clone()).await? {
+                break;
+            }
+            if output.send(to_msg(true)).await.is_err() {
+                return Ok(false);
+            }
         }
     }
 }

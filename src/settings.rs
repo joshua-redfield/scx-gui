@@ -1,7 +1,9 @@
 //! Settings remembered between runs, stored as a small `key=value` file.
 
 use crate::state::{AutoTrigger, SchedMode, UiMode};
-use std::{env, fs, path::PathBuf};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 /// The user's choices that persist across launches.
 pub struct Settings {
@@ -60,6 +62,20 @@ pub fn autostart_enabled() -> bool {
     autostart_path().is_some_and(|p| p.exists())
 }
 
+/// Path of this program's file, even if it has been rebuilt or reinstalled since it started.
+fn program_path() -> Result<PathBuf, String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    if exe.exists() {
+        return Ok(exe);
+    }
+    // Linux appends " (deleted)" once the running file is gone; its replacement has the old name.
+    exe.to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+        .ok_or_else(|| "the program file was moved or removed; restart the app".into())
+}
+
 /// Adds or removes the start-at-login entry; the app then starts hidden in the tray.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     let path = autostart_path().ok_or("no config directory found")?;
@@ -70,7 +86,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
             Err(e) => Err(e.to_string()),
         };
     }
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let exe = program_path()?;
     let exe = exe.to_string_lossy();
     // Characters that need escaping in an `Exec` line are rare in paths, so refuse them.
     if exe.chars().any(|c| matches!(c, '"' | '`' | '$' | '\\' | '%' | '\n')) {
@@ -84,6 +100,23 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         "[Desktop Entry]\nType=Application\nName=scx-gui\nComment=sched_ext scheduler manager\nExec={exec} --minimized\nTerminal=false\n"
     );
     fs::write(path, entry).map_err(|e| e.to_string())
+}
+
+/// Replaces `path` in one step, so it holds either the old contents or the new, never part of one.
+fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
+    // Write through a symlink (e.g. into a dotfiles folder) instead of replacing the link.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = target.with_extension("tmp");
+    let written = fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, &target));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 impl Settings {
@@ -155,6 +188,6 @@ impl Settings {
             self.auto_use_args,
             self.auto_args.replace(['\n', '\r'], " "),
         );
-        let _ = fs::write(path, contents);
+        let _ = write_atomically(&path, &contents);
     }
 }

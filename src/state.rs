@@ -30,8 +30,59 @@ pub fn mode_text(mode: SchedMode, args: &[String]) -> String {
     if args.is_empty() {
         mode.label().into()
     } else {
-        format!("Custom ({})", args.join(" "))
+        format!("Custom ({})", join_args(args))
     }
+}
+
+/// Splits typed arguments as a shell would, honouring quotes and backslashes (nothing is
+/// expanded). Returns `None` while a quote is unclosed or a backslash is left dangling.
+pub fn split_args(input: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    // `Some` once an argument has begun, so that `""` still counts as one.
+    let mut current: Option<String> = None;
+    let mut quote = None;
+    let mut chars = input.chars();
+
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            // Inside double quotes a backslash only escapes a quote or another backslash.
+            (Some('"'), '\\') => {
+                let next = chars.next()?;
+                let arg = current.get_or_insert_default();
+                if !matches!(next, '"' | '\\') {
+                    arg.push('\\');
+                }
+                arg.push(next);
+            }
+            (Some(_), _) => current.get_or_insert_default().push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                current.get_or_insert_default();
+            }
+            (None, '\\') => current.get_or_insert_default().push(chars.next()?),
+            (None, _) if c.is_whitespace() => args.extend(current.take()),
+            (None, _) => current.get_or_insert_default().push(c),
+        }
+    }
+    args.extend(current);
+    quote.is_none().then_some(args)
+}
+
+/// Joins arguments for display, quoting any that `split_args` would otherwise change.
+pub fn join_args(args: &[String]) -> String {
+    let quoted: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            let special = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\');
+            if arg.is_empty() || arg.contains(special) {
+                format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    quoted.join(" ")
 }
 
 /// What switches the auto-enabled scheduler on.
@@ -250,6 +301,20 @@ pub enum BackendCmd {
 }
 
 impl BackendCmd {
+    /// Refits a command that had to wait to what is running now; `None` if it no longer applies.
+    pub fn refit(self, running: bool) -> Option<Self> {
+        match self {
+            Self::Start { scheduler, mode } | Self::Switch { scheduler, mode } => {
+                Some(Self::launch(running, scheduler, mode))
+            }
+            Self::StartWithArgs { scheduler, args } | Self::SwitchWithArgs { scheduler, args } => {
+                Some(Self::launch_with_args(running, scheduler, args))
+            }
+            Self::Stop | Self::Restart => running.then_some(self),
+            Self::RestoreDefault => Some(self),
+        }
+    }
+
     /// Switch to `scheduler` if one is already running, otherwise start it.
     pub fn launch(running: bool, scheduler: String, mode: SchedMode) -> Self {
         if running {

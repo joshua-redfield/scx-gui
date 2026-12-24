@@ -9,7 +9,7 @@ use crate::kernel::{governor_is_performance, read_kernel_status};
 use crate::settings::{Settings, autostart_enabled, set_autostart};
 use crate::state::{
     AppSnapshot, AutoTrigger, BackendCmd, SchedMode, TrayAction, TriggerAvailability, UiMode,
-    status_text,
+    split_args, status_text,
 };
 use crate::tray::ScxTray;
 use auto::AutoSession;
@@ -19,12 +19,28 @@ use iced::{Task, Theme, daemon, window};
 use ksni::TrayMethods;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use subscriptions::{SHOW_RX, TRAY_RX};
 use tokio::sync::mpsc as tokio_mpsc;
 use windowing::open_main_window;
 
 /// Counts fetches as they start, so results can be told apart by age.
 static FETCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// How long typing must pause before it is saved.
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Longest a command may take before it is reported as failed.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest the read after a command may take.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest quitting waits for a command that is already running.
+const QUIT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Longest the app waits on quit for the previous scheduler to be restored.
+const QUIT_RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Set when the app is launched with `--minimized` (as the start-at-login entry does).
 static START_MINIMIZED: AtomicBool = AtomicBool::new(false);
@@ -93,9 +109,11 @@ enum Message {
     RestartClicked,
     DefaultClicked,
     RefreshClicked,
-    RefreshRequested,
+    /// The loader appeared or changed (`true`), or stopped (`false`).
+    LoaderChanged(bool),
     TrayCmd(BackendCmd),
-    ActionDone(Result<(), String>),
+    /// A command finished, with the numbered state read back after it, if that answered.
+    CommandDone(Result<(), String>, Option<(u64, AppSnapshot)>),
     SystemThemeChanged(Mode),
     /// The system's available auto-enable triggers were checked.
     TriggersProbed(TriggerAvailability),
@@ -109,6 +127,8 @@ enum Message {
     /// Time to re-read the CPU governor.
     GovernorTick,
     ToggleAutostart(bool),
+    /// Typing paused long enough to save, unless a newer keystroke replaced this one.
+    SaveDue(u64),
 }
 
 /// Which page the window is showing.
@@ -117,11 +137,6 @@ enum Page {
     Main,
     Settings,
     Error,
-}
-
-/// Splits an arguments string into separate arguments.
-fn split_args(input: &str) -> Vec<String> {
-    input.split_whitespace().map(ToString::to_string).collect()
 }
 
 struct ScxApp {
@@ -153,6 +168,16 @@ struct ScxApp {
     governor_last: Option<bool>,
     /// Set while auto-enable has taken over from what was running.
     auto_session: Option<AutoSession>,
+    /// Whether typed text is still waiting to be saved.
+    unsaved: bool,
+    /// Number of the newest delayed save; older ones do nothing.
+    save_generation: u64,
+    /// Set while a command is running, until the state it left has been read.
+    busy: bool,
+    /// The latest command asked for while another was running.
+    pending_cmd: Option<BackendCmd>,
+    /// Set once the app has started to quit.
+    quitting: bool,
     /// Which triggers this system can provide.
     triggers: TriggerAvailability,
     /// Whether the start-at-login entry exists.
@@ -226,6 +251,11 @@ impl ScxApp {
             trigger_state: None,
             governor_last: None,
             auto_session: None,
+            unsaved: false,
+            save_generation: 0,
+            busy: false,
+            pending_cmd: None,
+            quitting: false,
             triggers: TriggerAvailability::default(),
             autostart: autostart_enabled(),
             autostart_error: None,
@@ -265,12 +295,12 @@ impl ScxApp {
 
     /// Splits the custom-args text into separate arguments.
     fn parse_args(&self) -> Vec<String> {
-        split_args(&self.custom_args_input)
+        split_args(&self.custom_args_input).unwrap_or_default()
     }
 
-    /// Whether custom args are enabled but still blank, which would launch with no flags.
+    /// Whether custom args are enabled but blank or unfinished, so there is nothing to launch with.
     fn args_missing(&self) -> bool {
-        self.use_custom_args && self.custom_args_input.trim().is_empty()
+        self.use_custom_args && self.parse_args().is_empty()
     }
 
     /// Start or switch to the selected scheduler, with custom args if enabled.
@@ -290,7 +320,8 @@ impl ScxApp {
     }
 
     /// Writes the current settings to disk.
-    fn save_settings(&self) {
+    fn save_settings(&mut self) {
+        self.unsaved = false;
         Settings {
             minimize_to_tray: self.minimize_to_tray,
             ui_mode: self.ui_mode,
@@ -312,6 +343,24 @@ impl ScxApp {
         change(self);
         self.save_settings();
         Task::none()
+    }
+
+    /// Applies a typed change and saves it once typing pauses.
+    fn set_and_save_later(&mut self, change: impl FnOnce(&mut Self)) -> Task<Message> {
+        change(self);
+        self.unsaved = true;
+        self.save_generation += 1;
+        let generation = self.save_generation;
+        Task::perform(tokio::time::sleep(SAVE_DELAY), move |()| {
+            Message::SaveDue(generation)
+        })
+    }
+
+    /// Writes out any typed change that has not been saved yet.
+    fn flush_settings(&mut self) {
+        if self.unsaved {
+            self.save_settings();
+        }
     }
 
     /// Makes the picker follow a new snapshot; returns a scheduler to reload modes for.
@@ -382,15 +431,90 @@ impl ScxApp {
         }
     }
 
-    /// Runs a command, then refreshes the snapshot.
-    fn run_backend_cmd(&self, cmd: BackendCmd) -> Task<Message> {
+    /// Runs a command and then reads the state it left; one that arrives meanwhile waits.
+    fn run_backend_cmd(&mut self, cmd: BackendCmd) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        if self.busy {
+            // Only the latest request matters.
+            self.pending_cmd = Some(cmd);
+            return Task::none();
+        }
+        self.busy = true;
         let inspected = self.inspected_scheduler();
 
         Task::perform(
-            async move { execute_cmd(cmd).await },
-            Message::ActionDone,
+            async move {
+                // Both steps are bounded, so a hung loader cannot block later commands.
+                let res = tokio::time::timeout(COMMAND_TIMEOUT, execute_cmd(cmd))
+                    .await
+                    .unwrap_or_else(|_| Err("scx_loader did not answer in time".into()));
+                let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                let snap =
+                    tokio::time::timeout(READBACK_TIMEOUT, fetch_snapshot(inspected.as_deref()))
+                        .await
+                        .ok();
+                (res, snap.map(|snap| (seq, snap)))
+            },
+            |(res, snap)| Message::CommandDone(res, snap),
         )
-        .chain(fetch_task(inspected))
+    }
+
+    /// Takes in a finished command, then starts whatever was waiting for it.
+    fn finish_command(
+        &mut self,
+        res: Result<(), String>,
+        snap: Option<(u64, AppSnapshot)>,
+    ) -> Task<Message> {
+        self.action_error = res.err();
+        // Applied while still busy, so auto-enable only acts once the queue is settled.
+        let applied = snap.map_or_else(Task::none, |(seq, snap)| {
+            self.update(Message::SnapshotReceived(seq, snap))
+        });
+        self.busy = false;
+        if self.quitting {
+            return self.restore_and_exit();
+        }
+        let running = self.snapshot.is_running();
+        let next = match self.pending_cmd.take().and_then(|cmd| cmd.refit(running)) {
+            Some(cmd) => self.run_backend_cmd(cmd),
+            None => self.reconcile_auto(),
+        };
+        Task::batch([applied, next])
+    }
+
+    /// Starts quitting; a command still running is allowed to finish first.
+    fn quit(&mut self) -> Task<Message> {
+        // A second request must not cut off a restore already under way.
+        if self.quitting {
+            return Task::none();
+        }
+        self.quitting = true;
+        self.flush_settings();
+        self.pending_cmd = None;
+        if !self.busy {
+            return self.restore_and_exit();
+        }
+        // `finish_command` carries on from here; this only covers a command that hangs.
+        Task::future(tokio::time::sleep(QUIT_DEADLINE))
+            .discard()
+            .chain(iced::exit())
+    }
+
+    /// Exits, first putting back what an active auto-enable replaced.
+    fn restore_and_exit(&mut self) -> Task<Message> {
+        // Something may have been typed while a command was finishing.
+        self.flush_settings();
+        let Some(cmd) = self.end_auto_session() else {
+            return iced::exit();
+        };
+        Task::future(async move {
+            // Bounded, so an unresponsive loader cannot keep the app open.
+            let _ = tokio::time::timeout(QUIT_RESTORE_TIMEOUT, execute_cmd(cmd)).await;
+        })
+        .discard()
+        .chain(iced::exit())
     }
 
     /// Handles every message and returns any follow-up task.
@@ -414,7 +538,7 @@ impl ScxApp {
                 if self.main_window == Some(id) {
                     self.main_window = None;
                     if !self.minimize_to_tray || !self.tray_ok {
-                        return iced::exit();
+                        return self.quit();
                     }
                 }
                 Task::none()
@@ -432,7 +556,7 @@ impl ScxApp {
                 Some(id) => window::minimize(id, false).chain(window::gain_focus(id)),
                 None => self.show_window(),
             },
-            Message::Quit => iced::exit(),
+            Message::Quit => self.quit(),
             Message::SnapshotReceived(seq, mut snap) => {
                 // A fetch that started earlier can finish later; never let it
                 // overwrite a newer result.
@@ -475,7 +599,9 @@ impl ScxApp {
             Message::ToggleCustomArgs(enabled) => {
                 self.set_and_save(|s| s.use_custom_args = enabled)
             }
-            Message::CustomArgsChanged(val) => self.set_and_save(|s| s.custom_args_input = val),
+            Message::CustomArgsChanged(val) => {
+                self.set_and_save_later(|s| s.custom_args_input = val)
+            }
             Message::OpenSettings => {
                 // Re-check what is installed, so a newly added trigger shows up.
                 let probe = Task::perform(probe_triggers(), Message::TriggersProbed);
@@ -511,13 +637,21 @@ impl ScxApp {
             Message::RestartClicked => self.run_backend_cmd(BackendCmd::Restart),
             Message::DefaultClicked => self.run_backend_cmd(BackendCmd::RestoreDefault),
             Message::TrayCmd(cmd) => self.run_backend_cmd(cmd),
-            Message::RefreshClicked | Message::RefreshRequested => {
+            Message::RefreshClicked | Message::LoaderChanged(true) => {
                 fetch_task(self.inspected_scheduler())
             }
-            Message::ActionDone(res) => {
-                self.action_error = res.err();
-                Task::none()
+            Message::LoaderChanged(false) => {
+                // Nothing is read here: any call to the loader would start it again.
+                let snap = AppSnapshot {
+                    error_banner: Some("scx_loader stopped. Press Refresh to start it.".into()),
+                    kernel_status: read_kernel_status(),
+                    ..Default::default()
+                };
+                // Numbered like a fetch, so one still in flight cannot undo this.
+                let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                self.update(Message::SnapshotReceived(seq, snap))
             }
+            Message::CommandDone(res, snap) => self.finish_command(res, snap),
             Message::TriggersProbed(found) => {
                 self.triggers = found;
                 Task::none()
@@ -540,7 +674,16 @@ impl ScxApp {
             Message::AutoSchedulerSelected(sched) => self.set_and_save(|s| s.auto_scheduler = sched),
             Message::AutoModeSelected(mode) => self.set_and_save(|s| s.auto_mode = mode),
             Message::AutoToggleArgs(on) => self.set_and_save(|s| s.auto_use_args = on),
-            Message::AutoArgsChanged(val) => self.set_and_save(|s| s.auto_args_input = val),
+            Message::AutoArgsChanged(val) => {
+                self.set_and_save_later(|s| s.auto_args_input = val)
+            }
+            Message::SaveDue(generation) => {
+                // A later keystroke has its own save on the way.
+                if generation == self.save_generation {
+                    self.flush_settings();
+                }
+                Task::none()
+            }
             Message::TriggerChanged(active) => {
                 self.trigger_state = Some(active);
                 self.reconcile_auto()
