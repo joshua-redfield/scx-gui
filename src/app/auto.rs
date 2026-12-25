@@ -1,7 +1,7 @@
 //! Auto-enable: starts a chosen scheduler while a trigger is on and puts the old one back.
 
 use super::{Message, ScxApp};
-use crate::state::{AutoTrigger, BackendCmd, SchedMode, split_args};
+use crate::state::{AppSnapshot, AutoTrigger, BackendCmd, SchedMode, split_args};
 use iced::Task;
 
 /// What was running before auto-enable took over, so it can be put back.
@@ -45,9 +45,15 @@ impl ScxApp {
         }
     }
 
-    /// Whether the running scheduler is `scheduler` with `mode`, or with any custom args.
-    fn running_is(&self, scheduler: &str, mode: SchedMode, use_args: bool) -> bool {
-        let s = &self.snapshot;
+    /// Whether what `snap` shows running is what the current auto-enable asked for.
+    pub(super) fn run_by_trigger(&self, snap: &AppSnapshot) -> bool {
+        self.auto_session
+            .as_ref()
+            .is_some_and(|a| Self::running_is(snap, &a.scheduler, a.mode, a.use_args))
+    }
+
+    /// Whether `s` shows `scheduler` running with `mode`, or with any custom args.
+    fn running_is(s: &AppSnapshot, scheduler: &str, mode: SchedMode, use_args: bool) -> bool {
         s.is_running()
             && s.current_scheduler == scheduler
             && if use_args {
@@ -83,11 +89,45 @@ impl ScxApp {
         // With the loader gone there is nothing to undo, and a call would start it again.
         // If the user switched schedulers meanwhile, leave their choice alone.
         if !self.snapshot.connected
-            || !self.running_is(&session.scheduler, session.mode, session.use_args)
+            || !Self::running_is(
+                &self.snapshot,
+                &session.scheduler,
+                session.mode,
+                session.use_args,
+            )
         {
             return None;
         }
         self.restore_cmd(session.previous)
+    }
+
+    /// Short auto-enable status for the Settings header.
+    pub(super) fn settings_status(&self) -> String {
+        if let Some(err) = &self.autostart_error {
+            return err.clone();
+        }
+        if self.auto_trigger == AutoTrigger::Off {
+            return "Auto-enable is off".into();
+        }
+        if !self.triggers.has(self.auto_trigger) {
+            return "Trigger unavailable".into();
+        }
+        if self.auto_scheduler.is_empty() {
+            return "Choose a scheduler".into();
+        }
+        if self.auto_use_args {
+            match split_args(&self.auto_args_input) {
+                None => return "Unclosed quote".into(),
+                Some(args) if args.is_empty() => return "Arguments needed".into(),
+                Some(_) => {}
+            }
+        }
+        match (self.trigger_state, &self.auto_session) {
+            (None, _) => "Checking trigger...".into(),
+            (Some(false), _) => "Trigger off".into(),
+            (Some(true), Some(_)) => format!("Trigger on: {}", self.auto_scheduler),
+            (Some(true), None) => "Waiting for loader".into(),
+        }
     }
 
     /// Starts or ends an auto-enable to match the trigger, once both it and the loader have been read.
@@ -108,8 +148,12 @@ impl ScxApp {
                 let Some(cmd) = self.auto_apply_cmd() else {
                     return Task::none();
                 };
-                let already =
-                    self.running_is(&self.auto_scheduler, self.auto_mode, self.auto_use_args);
+                let already = Self::running_is(
+                    &self.snapshot,
+                    &self.auto_scheduler,
+                    self.auto_mode,
+                    self.auto_use_args,
+                );
                 let snap = &self.snapshot;
                 let previous = snap.is_running().then(|| Previous {
                     scheduler: snap.current_scheduler.clone(),
@@ -122,40 +166,16 @@ impl ScxApp {
                     mode: self.auto_mode,
                     use_args: self.auto_use_args,
                 });
+                // With nothing to launch, no new snapshot will come to recolor the tray.
+                self.sync_tray(&self.snapshot, self.applied_fetch);
                 if already { Task::none() } else { self.run_backend_cmd(cmd) }
             }
-            (false, true) => self
-                .end_auto_session()
-                .map_or_else(Task::none, |cmd| self.run_backend_cmd(cmd)),
+            (false, true) => {
+                let restore = self.end_auto_session();
+                self.sync_tray(&self.snapshot, self.applied_fetch);
+                restore.map_or_else(Task::none, |cmd| self.run_backend_cmd(cmd))
+            }
             _ => Task::none(),
-        }
-    }
-
-    /// One line saying what auto-enable is doing right now.
-    pub(super) fn auto_status(&self) -> String {
-        if let Some(err) = &self.autostart_error {
-            return err.clone();
-        }
-        if self.auto_trigger == AutoTrigger::Off {
-            return "Auto-enable is off.".into();
-        }
-        if !self.triggers.has(self.auto_trigger) {
-            return "This trigger isn't available on this system.".into();
-        }
-        if self.auto_scheduler.is_empty() {
-            return "Choose a scheduler to enable.".into();
-        }
-        if self.auto_use_args && self.auto_args_input.trim().is_empty() {
-            return "Enter the custom arguments to use.".into();
-        }
-        if self.auto_use_args && split_args(&self.auto_args_input).is_none() {
-            return "Close the quote in the custom arguments.".into();
-        }
-        match (self.trigger_state, &self.auto_session) {
-            (None, _) => "Checking the trigger...".into(),
-            (Some(false), _) => "Waiting for the trigger.".into(),
-            (Some(true), Some(_)) => format!("Trigger is on: {} is enabled.", self.auto_scheduler),
-            (Some(true), None) => "Trigger is on: waiting for the loader.".into(),
         }
     }
 }

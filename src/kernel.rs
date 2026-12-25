@@ -32,6 +32,32 @@ pub fn read_kernel_status() -> KernelExtStatus {
     }
 }
 
+/// Describes how the kernel disagrees with the scheduler the loader reports (`None` if nothing
+/// is running according to the loader). Returns `None` when they agree or it cannot be told.
+pub fn mismatch(loader: Option<&str>, status: &KernelExtStatus) -> Option<String> {
+    // Other states are passing ones, or mean the kernel could not be read.
+    match (loader, status.state.as_str()) {
+        (Some(name), "disabled") => Some(format!(
+            "scx_loader reports {name}, but the kernel is not running it. It may have crashed \
+             or been ejected. See: journalctl -u scx_loader"
+        )),
+        (None, "enabled") => Some(format!(
+            "The kernel is running \"{}\", but scx_loader reports no scheduler. It was probably \
+             started outside the loader.",
+            status.root_ops
+        )),
+        (Some(name), "enabled") => {
+            // Schedulers register as their name without "scx_", sometimes with a suffix.
+            let base = name.strip_prefix("scx_").unwrap_or(name);
+            let ops = status.root_ops.as_str();
+            (ops != "none" && !ops.contains(base)).then(|| {
+                format!("scx_loader reports {name}, but the kernel is running \"{ops}\".")
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Whether every CPU that has cpufreq uses the "performance" governor; `None` without cpufreq.
 pub fn governor_is_performance() -> Option<bool> {
     let mut seen = false;

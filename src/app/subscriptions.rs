@@ -9,6 +9,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 
+/// Time the tray icon spends in each half of its error blink.
+const BLINK_INTERVAL: Duration = Duration::from_millis(700);
+
 /// A channel receiver parked in a static until its subscription takes it.
 pub(super) type RxSlot<T> = OnceLock<Mutex<Option<tokio_mpsc::UnboundedReceiver<T>>>>;
 
@@ -19,9 +22,11 @@ pub(super) static TRAY_RX: RxSlot<TrayAction> = OnceLock::new();
 impl ScxApp {
     /// Collects the background event sources (timer, window, D-Bus, tray, theme).
     pub(super) fn subscription(&self) -> Subscription<Message> {
-        // The kernel status is only shown in the window, so only poll while it is open.
-        let sysfs_sub = if self.main_window.is_some() {
-            iced::time::every(Duration::from_secs(1)).map(|_| Message::SysfsTick)
+        // Polled even with the window closed, so the tray can warn of a kernel mismatch.
+        let sysfs_sub = iced::time::every(Duration::from_secs(1)).map(|_| Message::SysfsTick);
+        // Also runs one tick past the error, so the icon is never left red.
+        let blink_sub = if self.current_error().is_some() || self.tray_red {
+            iced::time::every(BLINK_INTERVAL).map(|_| Message::BlinkTick)
         } else {
             Subscription::none()
         };
@@ -59,7 +64,14 @@ impl ScxApp {
         };
 
         Subscription::batch([
-            sysfs_sub, window_sub, dbus_sub, tray_sub, show_sub, theme_sub, trigger_sub,
+            sysfs_sub,
+            blink_sub,
+            window_sub,
+            dbus_sub,
+            tray_sub,
+            show_sub,
+            theme_sub,
+            trigger_sub,
         ])
     }
 }

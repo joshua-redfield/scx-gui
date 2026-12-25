@@ -5,7 +5,8 @@ mod windowing;
 
 
 use crate::dbus::{Instance, claim_instance, execute_cmd, fetch_snapshot, probe_triggers};
-use crate::kernel::{governor_is_performance, read_kernel_status};
+use crate::journal::read_loader_journal;
+use crate::kernel::{governor_is_performance, mismatch, read_kernel_status};
 use crate::settings::{Settings, autostart_enabled, set_autostart};
 use crate::state::{
     AppSnapshot, AutoTrigger, BackendCmd, SchedMode, TrayAction, TriggerAvailability, UiMode,
@@ -19,13 +20,19 @@ use iced::{Task, Theme, daemon, window};
 use ksni::TrayMethods;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subscriptions::{SHOW_RX, TRAY_RX};
 use tokio::sync::mpsc as tokio_mpsc;
 use windowing::open_main_window;
 
+/// Numbers tray updates, which are spawned and can arrive out of order.
+static TRAY_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Counts fetches as they start, so results can be told apart by age.
 static FETCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// How long the kernel and loader must disagree before warning, to ride out switches.
+const MISMATCH_GRACE: Duration = Duration::from_secs(5);
 
 /// How long typing must pause before it is saved.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -102,13 +109,22 @@ enum Message {
     ErrorEditorAction(text_editor::Action),
     /// Copy the full error text to the clipboard.
     CopyError,
+    /// Open the Journal page and read the loader's journal.
+    OpenJournal,
+    /// Return to the page the Journal was opened from.
+    CloseJournal,
+    ReloadJournal,
+    JournalLoaded(String),
+    /// A cursor or selection action in the read-only journal text box.
+    JournalEditorAction(text_editor::Action),
+    CopyJournal,
     UiModeSelected(UiMode),
     StartClicked,
     SwitchClicked,
     StopClicked,
     RestartClicked,
     DefaultClicked,
-    RefreshClicked,
+    ReconnectClicked,
     /// The loader appeared or changed (`true`), or stopped (`false`).
     LoaderChanged(bool),
     TrayCmd(BackendCmd),
@@ -126,6 +142,8 @@ enum Message {
     TriggerChanged(bool),
     /// Time to re-read the CPU governor.
     GovernorTick,
+    /// Time to alternate the tray icon between red and its usual color.
+    BlinkTick,
     ToggleAutostart(bool),
     /// Typing paused long enough to save, unless a newer keystroke replaced this one.
     SaveDue(u64),
@@ -137,6 +155,7 @@ enum Page {
     Main,
     Settings,
     Error,
+    Journal,
 }
 
 struct ScxApp {
@@ -152,10 +171,20 @@ struct ScxApp {
     ui_mode: UiMode,
     page: Page,
     tray_handle: Arc<Mutex<Option<ksni::Handle<ScxTray>>>>,
+    /// A kernel/loader disagreement not yet old enough to report, and when it was first seen.
+    mismatch_seen: Option<(String, Instant)>,
+    /// Set once the kernel has disagreed with the loader for long enough.
+    kernel_warning: Option<String>,
+    /// Whether the tray icon is currently in the red half of its blink.
+    tray_red: bool,
     system_mode: Mode,
     action_error: Option<String>,
     /// Read-only text of the error shown on the Error page.
     error_content: text_editor::Content,
+    /// Read-only text shown on the Journal page.
+    journal_content: text_editor::Content,
+    /// The page the Journal's Back button returns to.
+    journal_back: Page,
     tray_ok: bool,
     auto_trigger: AutoTrigger,
     auto_scheduler: String,
@@ -239,9 +268,14 @@ impl ScxApp {
             ui_mode: settings.ui_mode,
             page: Page::Main,
             tray_handle,
+            mismatch_seen: None,
+            kernel_warning: None,
+            tray_red: false,
             system_mode: Mode::None,
             action_error: None,
             error_content: text_editor::Content::new(),
+            journal_content: text_editor::Content::new(),
+            journal_back: Page::Main,
             tray_ok: true,
             auto_trigger: settings.auto_trigger,
             auto_scheduler: settings.auto_scheduler,
@@ -363,6 +397,46 @@ impl ScxApp {
         }
     }
 
+    /// Warns once the kernel and the loader have disagreed for a few seconds.
+    fn check_kernel(&mut self) {
+        let snap = &self.snapshot;
+        // While a command runs the two are expected to differ.
+        let found = if self.busy || !snap.connected {
+            None
+        } else {
+            let loader = snap.is_running().then_some(snap.current_scheduler.as_str());
+            mismatch(loader, &snap.kernel_status)
+        };
+        let Some(found) = found else {
+            self.mismatch_seen = None;
+            self.kernel_warning = None;
+            return;
+        };
+        match &self.mismatch_seen {
+            Some((seen, since)) if *seen == found => {
+                if since.elapsed() >= MISMATCH_GRACE {
+                    self.kernel_warning = Some(found);
+                }
+            }
+            _ => {
+                self.mismatch_seen = Some((found, Instant::now()));
+                self.kernel_warning = None;
+            }
+        }
+    }
+
+    /// Flips the tray between red and its usual color, settling on usual once the error is gone.
+    fn blink_tray(&mut self) {
+        self.tray_red = !self.tray_red && self.current_error().is_some();
+        let flash_red = self.tray_red;
+        let handle = self.tray_handle.lock().ok().and_then(|g| g.clone());
+        if let Some(handle) = handle {
+            tokio::spawn(async move {
+                handle.update(move |t| t.flash_red = flash_red).await;
+            });
+        }
+    }
+
     /// Makes the picker follow a new snapshot; returns a scheduler to reload modes for.
     fn follow_snapshot(&mut self, snap: &AppSnapshot) -> Option<String> {
         let mut refetch: Option<String> = None;
@@ -411,14 +485,18 @@ impl ScxApp {
             let default_sched = snap.default_scheduler.clone();
             let default_mode = snap.default_mode;
             let supported = Arc::clone(&snap.supported_schedulers);
+            let by_trigger = self.run_by_trigger(snap);
+            // Two syncs can share a snapshot, so each is also numbered itself.
+            let order = (seq, TRAY_SEQ.fetch_add(1, Ordering::Relaxed));
             tokio::spawn(async move {
                 handle
                     .update(move |t| {
                         // Updates are spawned separately and can arrive out of order.
-                        if seq < t.synced_seq {
+                        if order < t.synced {
                             return;
                         }
-                        t.synced_seq = seq;
+                        t.synced = order;
+                        t.by_trigger = by_trigger;
                         t.current_scheduler.clone_from(&sched);
                         t.current_mode = mode;
                         t.current_args.clone_from(&args);
@@ -588,6 +666,7 @@ impl ScxApp {
             }
             Message::SysfsTick => {
                 self.snapshot.kernel_status = read_kernel_status();
+                self.check_kernel();
                 Task::none()
             }
             Message::SchedulerSelected(sched) => {
@@ -623,6 +702,33 @@ impl ScxApp {
                 Task::none()
             }
             Message::CopyError => iced::clipboard::write(self.error_content.text()),
+            Message::OpenJournal => {
+                self.journal_back = self.page;
+                self.journal_content = text_editor::Content::with_text("Reading the journal...");
+                Task::batch([
+                    self.change_view(|s| s.page = Page::Journal),
+                    Task::perform(read_loader_journal(), Message::JournalLoaded),
+                ])
+            }
+            Message::CloseJournal => self.change_view(|s| s.page = s.journal_back),
+            Message::ReloadJournal => {
+                Task::perform(read_loader_journal(), Message::JournalLoaded)
+            }
+            Message::JournalLoaded(journal) => {
+                self.journal_content = text_editor::Content::with_text(&journal);
+                // Newest entries are last, so start at the end.
+                self.journal_content.perform(text_editor::Action::Move(
+                    text_editor::Motion::DocumentEnd,
+                ));
+                Task::none()
+            }
+            Message::JournalEditorAction(action) => {
+                if !action.is_edit() {
+                    self.journal_content.perform(action);
+                }
+                Task::none()
+            }
+            Message::CopyJournal => iced::clipboard::write(self.journal_content.text()),
             Message::UiModeSelected(mode) => self.change_view(|s| {
                 s.ui_mode = mode;
                 s.save_settings();
@@ -637,13 +743,13 @@ impl ScxApp {
             Message::RestartClicked => self.run_backend_cmd(BackendCmd::Restart),
             Message::DefaultClicked => self.run_backend_cmd(BackendCmd::RestoreDefault),
             Message::TrayCmd(cmd) => self.run_backend_cmd(cmd),
-            Message::RefreshClicked | Message::LoaderChanged(true) => {
+            Message::ReconnectClicked | Message::LoaderChanged(true) => {
                 fetch_task(self.inspected_scheduler())
             }
             Message::LoaderChanged(false) => {
                 // Nothing is read here: any call to the loader would start it again.
                 let snap = AppSnapshot {
-                    error_banner: Some("scx_loader stopped. Press Refresh to start it.".into()),
+                    error_banner: Some("scx_loader stopped. Press Reconnect to start it.".into()),
                     kernel_status: read_kernel_status(),
                     ..Default::default()
                 };
@@ -687,6 +793,10 @@ impl ScxApp {
             Message::TriggerChanged(active) => {
                 self.trigger_state = Some(active);
                 self.reconcile_auto()
+            }
+            Message::BlinkTick => {
+                self.blink_tray();
+                Task::none()
             }
             Message::GovernorTick => {
                 let now = governor_is_performance().unwrap_or(false);

@@ -15,8 +15,12 @@ pub struct ScxTray {
     pub default_scheduler: String,
     pub default_mode: SchedMode,
     pub supported_schedulers: Vec<String>,
-    /// Number of the newest snapshot applied to this tray; older ones are ignored.
-    pub synced_seq: u64,
+    /// Set on every other blink while there is an error, to turn the icon red.
+    pub flash_red: bool,
+    /// Whether an auto-enable trigger is what has the scheduler running.
+    pub by_trigger: bool,
+    /// Snapshot and update numbers of the newest sync applied; older ones are ignored.
+    pub synced: (u64, u64),
     action_tx: UnboundedSender<TrayAction>,
 }
 
@@ -40,7 +44,9 @@ impl ScxTray {
             default_scheduler: NO_SCHEDULER.into(),
             default_mode: SchedMode::Auto,
             supported_schedulers: Vec::new(),
-            synced_seq: 0,
+            flash_red: false,
+            by_trigger: false,
+            synced: (0, 0),
             action_tx,
         }
     }
@@ -65,8 +71,13 @@ impl ScxTray {
         const SIZE: i32 = 24;
         let active = self.has_active_scheduler();
 
-        // Accent color: emerald green when active, slate blue when idle/unknown
-        let (accent_r, accent_g, accent_b) = if active {
+        // Accent color: bright blue when a trigger is running the scheduler, emerald green
+        // when otherwise active, slate blue-gray when idle/unknown
+        let (accent_r, accent_g, accent_b) = if self.flash_red {
+            (235_u8, 60_u8, 60_u8)
+        } else if active && self.by_trigger {
+            (45_u8, 135_u8, 255_u8)
+        } else if active {
             (72_u8, 204_u8, 128_u8)
         } else {
             (130_u8, 155_u8, 195_u8)

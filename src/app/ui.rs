@@ -1,4 +1,4 @@
-//! The views: main window, error page, and settings page.
+//! The views: main window, error, journal and settings pages.
 
 use super::{Message, Page, ScxApp};
 use crate::state::{AutoTrigger, SchedMode, UiMode, join_args, mode_text, split_args};
@@ -20,6 +20,7 @@ impl ScxApp {
             Page::Main => self.main_view(),
             Page::Settings => self.settings_view(),
             Page::Error => self.error_view(),
+            Page::Journal => self.journal_view(),
         }
     }
 
@@ -29,30 +30,36 @@ impl ScxApp {
             .spacing(12)
             .padding(16);
         if self.ui_mode == UiMode::Advanced {
-            body = body.push(self.status_card());
+            body = body.push(self.status_card()).push(rule::horizontal(1));
         }
         body = body.push(self.control_card());
         body.into()
     }
 
-    /// Title row with the connection state and the Refresh / Settings buttons.
+    /// Title row with the connection state and Settings, plus Reconnect when disconnected.
     fn header_row(&self) -> Element<'_, Message> {
         let conn_label = if self.snapshot.connected {
-            text("● org.scx.Loader Connected")
+            text("● Connected")
         } else {
-            text("● D-Bus Disconnected")
+            text("● Disconnected")
         };
 
-        row![
+        let mut header = row![
             text("sched_ext Manager").size(20),
             iced::widget::Space::new().width(Length::Fill),
             conn_label,
-            button("Refresh").on_press(Message::RefreshClicked),
-            button("Settings").on_press(Message::OpenSettings),
         ]
         .spacing(10)
-        .align_y(iced::Alignment::Center)
-        .into()
+        .align_y(iced::Alignment::Center);
+        // Connected, the app keeps itself up to date, so there is nothing to press.
+        if !self.snapshot.connected {
+            header = header.push(button("Reconnect").on_press(Message::ReconnectClicked));
+        }
+        // Advanced only, to keep Minimal uncluttered.
+        if self.ui_mode == UiMode::Advanced {
+            header = header.push(button("Journal").on_press(Message::OpenJournal));
+        }
+        header.push(button("Settings").on_press(Message::OpenSettings)).into()
     }
 
     /// The Live Status card (shown in Advanced mode).
@@ -79,7 +86,8 @@ impl ScxApp {
             ]
             .spacing(4),
         )
-        .padding(12)
+        // No top or bottom padding: the dividers around it already set it apart.
+        .padding(iced::Padding::ZERO.left(12).right(12))
         .width(Length::Fill)
         .into()
     }
@@ -121,7 +129,7 @@ impl ScxApp {
             );
         }
 
-        let mut control_col = column![
+        let control_col = column![
             text("Scheduler Control").size(15),
             row![text("Scheduler:"), sched_picker]
                 .spacing(10)
@@ -134,19 +142,34 @@ impl ScxApp {
         ]
         .spacing(8);
 
-        if self.ui_mode == UiMode::Advanced && !self.snapshot.mode_args.is_empty() {
-            control_col = control_col.push(text("Resolved Mode Arguments:").size(13));
-            for (mode, args) in &self.snapshot.mode_args {
-                let args_str = if args.is_empty() {
-                    "(default)".to_string()
-                } else {
-                    join_args(args)
-                };
-                control_col = control_col.push(text(format!("  {}: {}", mode.label(), args_str)));
-            }
+        // The card always follows a divider, so it needs no top padding of its own. Minimal
+        // drops the bottom too: the window margin is enough, and the args field needs the room.
+        let mut padding = iced::Padding::new(12.0).top(0);
+        if self.ui_mode == UiMode::Minimal {
+            padding.bottom = 0.0;
+        }
+        if self.ui_mode != UiMode::Advanced || self.snapshot.mode_args.is_empty() {
+            return container(control_col).padding(padding).width(Length::Fill).into();
         }
 
-        container(control_col).padding(12).width(Length::Fill).into()
+        let mut resolved = column![text("Resolved Mode Arguments:").size(13)].spacing(8);
+        for (mode, args) in &self.snapshot.mode_args {
+            let args_str = if args.is_empty() {
+                "(default)".to_string()
+            } else {
+                join_args(args)
+            };
+            resolved = resolved.push(text(format!("  {}: {}", mode.label(), args_str)));
+        }
+
+        // The divider sits between the two, outside their padding, to match the others.
+        column![
+            container(control_col).padding(padding.bottom(0)).width(Length::Fill),
+            rule::horizontal(1),
+            container(resolved).padding(padding.top(0)).width(Length::Fill),
+        ]
+        .spacing(12)
+        .into()
     }
 
     /// One radio button per mode, with a `*` on modes the loader has configured.
@@ -193,11 +216,12 @@ impl ScxApp {
         buttons.into()
     }
 
-    /// The current error: a failed action, or the loader being unreachable.
+    /// The current error: a failed action, an unreachable loader, or a kernel mismatch.
     pub(super) fn current_error(&self) -> Option<&str> {
         self.action_error
             .as_deref()
             .or(self.snapshot.error_banner.as_deref())
+            .or(self.kernel_warning.as_deref())
     }
 
     /// The error page: the full message in a read-only, copyable text box.
@@ -216,7 +240,39 @@ impl ScxApp {
             text_editor(&self.error_content)
                 .on_action(Message::ErrorEditorAction)
                 .height(Length::Fill),
-            button("Copy").on_press(Message::CopyError),
+            row![
+                button("Copy").on_press(Message::CopyError),
+                button("Journal").on_press(Message::OpenJournal),
+            ]
+            .spacing(10),
+        ]
+        .spacing(12)
+        .padding(16)
+        .into()
+    }
+
+    /// The journal page: the loader's newest log lines in a read-only text box.
+    fn journal_view(&self) -> Element<'_, Message> {
+        let header = row![
+            button("← Back").on_press(Message::CloseJournal),
+            text("scx_loader Journal").size(20),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+
+        column![
+            header,
+            rule::horizontal(1),
+            text_editor(&self.journal_content)
+                .on_action(Message::JournalEditorAction)
+                .font(iced::Font::MONOSPACE)
+                .size(12)
+                .height(Length::Fill),
+            row![
+                button("Reload").on_press(Message::ReloadJournal),
+                button("Copy").on_press(Message::CopyJournal),
+            ]
+            .spacing(10),
         ]
         .spacing(12)
         .padding(16)
@@ -228,6 +284,10 @@ impl ScxApp {
         let header = row![
             button("← Back").on_press(Message::CloseSettings),
             text("Settings").size(20),
+            // Like the main header: status on the right, and no added window height.
+            text(format!("● {}", self.settings_status()))
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
@@ -254,7 +314,7 @@ impl ScxApp {
         .into()
     }
 
-    /// The auto-enable controls: when to switch, what to enable, and a status line.
+    /// The auto-enable controls: when to switch, and what to enable.
     fn auto_section(&self) -> Element<'_, Message> {
         // Offer what this system can provide, plus the saved choice so it never vanishes.
         let options: Vec<AutoTrigger> = AutoTrigger::ALL
@@ -307,7 +367,6 @@ impl ScxApp {
             trigger_row,
             scheduler_row,
             args_or_mode,
-            text(self.auto_status()).size(13),
         ]
         .spacing(10)
         .into()

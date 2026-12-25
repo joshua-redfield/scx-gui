@@ -8,10 +8,11 @@ use iced::{Task, window};
 /// Window size and minimum size that fit a page in the given interface mode.
 fn window_limits(page: Page, ui_mode: UiMode) -> (iced::Size, iced::Size) {
     let ((w, h), (min_w, min_h)) = match (page, ui_mode) {
-        (Page::Main, UiMode::Advanced) => ((620.0, 635.0), (620.0, 635.0)),
-        (Page::Main, UiMode::Minimal) => ((620.0, 275.0), (620.0, 275.0)),
-        (Page::Settings, _) => ((560.0, 370.0), (560.0, 370.0)),
+        (Page::Main, UiMode::Advanced) => ((620.0, 600.0), (620.0, 600.0)),
+        (Page::Main, UiMode::Minimal) => ((620.0, 250.0), (620.0, 250.0)),
+        (Page::Settings, _) => ((560.0, 350.0), (560.0, 350.0)),
         (Page::Error, _) => ((560.0, 300.0), (560.0, 300.0)),
+        (Page::Journal, _) => ((620.0, 600.0), (620.0, 600.0)),
     };
     (iced::Size::new(w, h), iced::Size::new(min_w, min_h))
 }

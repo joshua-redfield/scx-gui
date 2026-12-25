@@ -1,5 +1,6 @@
 mod app;
 mod dbus;
+mod journal;
 mod kernel;
 mod settings;
 mod state;
