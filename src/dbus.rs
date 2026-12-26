@@ -1,4 +1,4 @@
-use crate::kernel::{governor_is_performance, read_kernel_status};
+use crate::kernel::{available_governors, read_kernel_status};
 use crate::state::{AppSnapshot, BackendCmd, SchedMode, TriggerAvailability};
 use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -190,8 +190,15 @@ where
                 // Checked first, so a stopping loader is noticed before its last signals.
                 biased;
                 ev = owner_changes.next() => {
-                    if ev.is_none() {
+                    let Some(change) = ev else {
                         return Ok(true);
+                    };
+                    // A quick restart may already have a new owner, so report the old one leaving.
+                    if change.args()?.old_owner.is_some()
+                        && std::mem::take(present)
+                        && output.send(to_msg(false)).await.is_err()
+                    {
+                        return Ok(false);
                     }
                     // The loader started, stopped or restarted: look again.
                     break;
@@ -356,8 +363,8 @@ pub async fn probe_triggers() -> TriggerAvailability {
     let (gamemode, power_profile) = tokio::join!(probe_gamemode(), probe_power_profile());
     TriggerAvailability {
         gamemode: gamemode.unwrap_or(false),
-        power_profile: power_profile.unwrap_or(false),
-        governor: governor_is_performance().is_some(),
+        profiles: power_profile.unwrap_or_default(),
+        governors: available_governors(),
     }
 }
 
@@ -372,13 +379,13 @@ async fn probe_gamemode() -> Result<bool> {
     Ok(activatable.iter().any(|n| n.as_str() == GAMEMODE_NAME))
 }
 
-/// Whether power-profiles-daemon is running and offers a "performance" profile.
-async fn probe_power_profile() -> Result<bool> {
+/// The profiles power-profiles-daemon offers; empty when it is not running.
+async fn probe_power_profile() -> Result<Vec<String>> {
     let conn = system_bus().await?;
     let dbus = DBusProxy::new(&conn).await?;
     match power_profiles_proxy(&conn, &dbus).await? {
-        Some(proxy) => Ok(offers_performance(&proxy).await),
-        None => Ok(false),
+        Some(proxy) => Ok(offered_profiles(&proxy).await),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -401,31 +408,31 @@ async fn power_profiles_proxy(
     Ok(None)
 }
 
-/// Whether the daemon lists a "performance" profile (not every machine has one).
-async fn offers_performance(proxy: &PowerProfilesProxy<'_>) -> bool {
-    proxy.profiles().await.is_ok_and(|profiles| {
-        profiles.iter().any(|p| {
-            p.get("Profile")
-                .and_then(|v| v.downcast_ref::<&str>().ok())
-                == Some("performance")
-        })
-    })
+/// The names of the profiles the daemon lists (they differ between machines).
+async fn offered_profiles(proxy: &PowerProfilesProxy<'_>) -> Vec<String> {
+    let profiles = proxy.profiles().await.unwrap_or_default();
+    profiles
+        .iter()
+        .filter_map(|p| p.get("Profile")?.downcast_ref::<&str>().ok())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Sends `value` unless it repeats the last one sent; `false` means the receiver is gone.
-async fn emit<M, S>(
+async fn emit<M, S, T>(
     output: &mut S,
-    to_msg: fn(bool) -> M,
-    last: &mut Option<bool>,
-    value: bool,
+    to_msg: fn(T) -> M,
+    last: &mut Option<T>,
+    value: T,
 ) -> bool
 where
     S: Sink<M> + Unpin,
+    T: Clone + PartialEq,
 {
-    if *last == Some(value) {
+    if last.as_ref() == Some(&value) {
         return true;
     }
-    *last = Some(value);
+    *last = Some(value.clone());
     output.send(to_msg(value)).await.is_ok()
 }
 
@@ -495,8 +502,8 @@ where
     }
 }
 
-/// Reports whether the active power profile is "performance", reconnecting if the bus drops.
-pub async fn watch_power_profile<M, S>(mut output: S, to_msg: fn(bool) -> M)
+/// Reports the active power profile (empty without a daemon), reconnecting if the bus drops.
+pub async fn watch_power_profile<M, S>(mut output: S, to_msg: fn(String) -> M)
 where
     S: Sink<M> + Unpin,
 {
@@ -511,7 +518,7 @@ where
 }
 
 /// Runs one connect-and-watch session of the power-profile trigger; `Ok(false)` means the receiver is gone.
-async fn power_profile_session<M, S>(output: &mut S, to_msg: fn(bool) -> M) -> Result<bool>
+async fn power_profile_session<M, S>(output: &mut S, to_msg: fn(String) -> M) -> Result<bool>
 where
     S: Sink<M> + Unpin,
 {
@@ -529,7 +536,7 @@ where
 
     loop {
         let Some(proxy) = power_profiles_proxy(&conn, &dbus).await? else {
-            if !emit(output, to_msg, &mut last, false).await {
+            if !emit(output, to_msg, &mut last, String::new()).await {
                 return Ok(false);
             }
             if owner_changes.next().await.is_none() {
@@ -540,7 +547,7 @@ where
 
         let mut changes = proxy.receive_active_profile_changed().await;
         let profile = proxy.active_profile().await.unwrap_or_default();
-        if !emit(output, to_msg, &mut last, profile == "performance").await {
+        if !emit(output, to_msg, &mut last, profile).await {
             return Ok(false);
         }
         loop {
@@ -548,7 +555,7 @@ where
                 ev = changes.next() => {
                     let Some(ev) = ev else { return Ok(true); };
                     let profile = ev.get().await.unwrap_or_default();
-                    if !emit(output, to_msg, &mut last, profile == "performance").await {
+                    if !emit(output, to_msg, &mut last, profile).await {
                         return Ok(false);
                     }
                 }

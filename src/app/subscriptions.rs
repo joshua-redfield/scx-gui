@@ -55,7 +55,7 @@ impl ScxApp {
             }),
             AutoTrigger::PowerProfile => Subscription::run(|| {
                 stream::channel(16, |output| {
-                    dbus::watch_power_profile(output, Message::TriggerChanged)
+                    dbus::watch_power_profile(output, Message::ProfileChanged)
                 })
             }),
             AutoTrigger::Governor => {

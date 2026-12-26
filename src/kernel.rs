@@ -58,25 +58,38 @@ pub fn mismatch(loader: Option<&str>, status: &KernelExtStatus) -> Option<String
     }
 }
 
-/// Whether every CPU that has cpufreq uses the "performance" governor; `None` without cpufreq.
-pub fn governor_is_performance() -> Option<bool> {
-    let mut seen = false;
-    for entry in fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
-        let name = entry.file_name();
-        let is_cpu = name
-            .to_string_lossy()
-            .strip_prefix("cpu")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        if !is_cpu {
-            continue;
-        }
-        let Ok(governor) = fs::read_to_string(entry.path().join("cpufreq/scaling_governor")) else {
-            continue;
-        };
-        seen = true;
-        if governor.trim() != "performance" {
-            return Some(false);
-        }
-    }
-    seen.then_some(true)
+/// The contents of `cpufreq/<file>` for every CPU that has it.
+fn cpufreq_values(file: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix("cpu")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|entry| fs::read_to_string(entry.path().join("cpufreq").join(file)).ok())
+        .collect()
+}
+
+/// Every governor some CPU can use; empty without cpufreq.
+pub fn available_governors() -> Vec<String> {
+    let mut governors: Vec<String> = cpufreq_values("scaling_available_governors")
+        .iter()
+        .flat_map(|line| line.split_whitespace())
+        .map(str::to_string)
+        .collect();
+    governors.sort();
+    governors.dedup();
+    governors
+}
+
+/// Whether every CPU that has cpufreq uses the `wanted` governor; `None` without cpufreq.
+pub fn governor_is(wanted: &str) -> Option<bool> {
+    let current = cpufreq_values("scaling_governor");
+    (!current.is_empty()).then(|| current.iter().all(|g| g.trim() == wanted))
 }

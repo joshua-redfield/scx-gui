@@ -19,6 +19,8 @@ pub(super) struct AutoSession {
     scheduler: String,
     mode: SchedMode,
     use_args: bool,
+    /// The loader went away with this applied, so it has to be applied again.
+    interrupted: bool,
 }
 
 impl ScxApp {
@@ -27,6 +29,15 @@ impl ScxApp {
         match self.auto_trigger {
             AutoTrigger::Off => Some(false),
             _ => self.trigger_state,
+        }
+    }
+
+    /// The values the selected trigger can watch for, and the one picked.
+    pub(super) fn trigger_values(&self) -> Option<(&[String], &String)> {
+        match self.auto_trigger {
+            AutoTrigger::PowerProfile => Some((&self.triggers.profiles, &self.auto_profile)),
+            AutoTrigger::Governor => Some((&self.triggers.governors, &self.auto_governor)),
+            AutoTrigger::Off | AutoTrigger::GameMode => None,
         }
     }
 
@@ -47,9 +58,9 @@ impl ScxApp {
 
     /// Whether what `snap` shows running is what the current auto-enable asked for.
     pub(super) fn run_by_trigger(&self, snap: &AppSnapshot) -> bool {
-        self.auto_session
-            .as_ref()
-            .is_some_and(|a| Self::running_is(snap, &a.scheduler, a.mode, a.use_args))
+        self.auto_session.as_ref().is_some_and(|a| {
+            !a.interrupted && Self::running_is(snap, &a.scheduler, a.mode, a.use_args)
+        })
     }
 
     /// Whether `s` shows `scheduler` running with `mode`, or with any custom args.
@@ -101,6 +112,16 @@ impl ScxApp {
         self.restore_cmd(session.previous)
     }
 
+    /// Marks an auto-enable for reapplying, as the loader is gone and its scheduler with it.
+    pub(super) fn interrupt_auto_session(&mut self) {
+        // A scheduler the user switched to is not marked, so the takeover rule still holds.
+        if let Some(a) = &mut self.auto_session
+            && Self::running_is(&self.snapshot, &a.scheduler, a.mode, a.use_args)
+        {
+            a.interrupted = true;
+        }
+    }
+
     /// Short auto-enable status for the Settings header.
     pub(super) fn settings_status(&self) -> String {
         if let Some(err) = &self.autostart_error {
@@ -109,7 +130,11 @@ impl ScxApp {
         if self.auto_trigger == AutoTrigger::Off {
             return "Auto-enable is off".into();
         }
-        if !self.triggers.has(self.auto_trigger) {
+        // A saved profile or governor may not exist here (e.g. after a driver change).
+        let missing = self
+            .trigger_values()
+            .is_some_and(|(offered, picked)| !offered.contains(picked));
+        if !self.triggers.has(self.auto_trigger) || missing {
             return "Trigger unavailable".into();
         }
         if self.auto_scheduler.is_empty() {
@@ -125,8 +150,10 @@ impl ScxApp {
         match (self.trigger_state, &self.auto_session) {
             (None, _) => "Checking trigger...".into(),
             (Some(false), _) => "Trigger off".into(),
-            (Some(true), Some(_)) => format!("Trigger on: {}", self.auto_scheduler),
-            (Some(true), None) => "Waiting for loader".into(),
+            (Some(true), Some(a)) if !a.interrupted => {
+                format!("Trigger on: {}", self.auto_scheduler)
+            }
+            (Some(true), _) => "Waiting for loader".into(),
         }
     }
 
@@ -143,8 +170,10 @@ impl ScxApp {
         if !self.snapshot.connected {
             return Task::none();
         }
-        match (wanted, self.auto_session.is_some()) {
-            (true, false) => {
+        let interrupted = self.auto_session.as_ref().map(|a| a.interrupted);
+        match (wanted, interrupted) {
+            // Not applied yet, or lost when the loader went away.
+            (true, None | Some(true)) => {
                 let Some(cmd) = self.auto_apply_cmd() else {
                     return Task::none();
                 };
@@ -155,22 +184,27 @@ impl ScxApp {
                     self.auto_use_args,
                 );
                 let snap = &self.snapshot;
-                let previous = snap.is_running().then(|| Previous {
-                    scheduler: snap.current_scheduler.clone(),
-                    mode: snap.current_mode,
-                    args: snap.current_args.clone(),
-                });
+                // After a loader restart, keep what was running before the first apply.
+                let previous = match self.auto_session.take() {
+                    Some(lost) => lost.previous,
+                    None => snap.is_running().then(|| Previous {
+                        scheduler: snap.current_scheduler.clone(),
+                        mode: snap.current_mode,
+                        args: snap.current_args.clone(),
+                    }),
+                };
                 self.auto_session = Some(AutoSession {
                     previous,
                     scheduler: self.auto_scheduler.clone(),
                     mode: self.auto_mode,
                     use_args: self.auto_use_args,
+                    interrupted: false,
                 });
                 // With nothing to launch, no new snapshot will come to recolor the tray.
                 self.sync_tray(&self.snapshot, self.applied_fetch);
                 if already { Task::none() } else { self.run_backend_cmd(cmd) }
             }
-            (false, true) => {
+            (false, Some(_)) => {
                 let restore = self.end_auto_session();
                 self.sync_tray(&self.snapshot, self.applied_fetch);
                 restore.map_or_else(Task::none, |cmd| self.run_backend_cmd(cmd))

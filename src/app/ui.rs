@@ -321,12 +321,23 @@ impl ScxApp {
             .into_iter()
             .filter(|t| self.triggers.has(*t) || *t == self.auto_trigger)
             .collect();
-        let trigger_row = row![
+        let mut trigger_row = row![
             text("Enable when:"),
             pick_list(options, Some(self.auto_trigger), Message::AutoTriggerSelected),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
+
+        // Shares the row, so the window needs no extra height.
+        if let Some((values, picked)) = self.trigger_values() {
+            trigger_row = trigger_row.push(text("is")).push(pick_list(
+                values,
+                Some(picked),
+                Message::AutoValueSelected,
+            ));
+        } else if self.auto_trigger == AutoTrigger::GameMode {
+            trigger_row = trigger_row.push(text("is active"));
+        }
 
         let selected = (!self.auto_scheduler.is_empty()).then_some(&self.auto_scheduler);
         let scheduler_row = row![

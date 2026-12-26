@@ -6,7 +6,7 @@ mod windowing;
 
 use crate::dbus::{Instance, claim_instance, execute_cmd, fetch_snapshot, probe_triggers};
 use crate::journal::read_loader_journal;
-use crate::kernel::{governor_is_performance, mismatch, read_kernel_status};
+use crate::kernel::{governor_is, mismatch, read_kernel_status};
 use crate::settings::{Settings, autostart_enabled, set_autostart};
 use crate::state::{
     AppSnapshot, AutoTrigger, BackendCmd, SchedMode, TrayAction, TriggerAvailability, UiMode,
@@ -134,12 +134,16 @@ enum Message {
     /// The system's available auto-enable triggers were checked.
     TriggersProbed(TriggerAvailability),
     AutoTriggerSelected(AutoTrigger),
+    /// The profile or governor that should turn auto-enable on was picked.
+    AutoValueSelected(String),
     AutoSchedulerSelected(String),
     AutoModeSelected(SchedMode),
     AutoToggleArgs(bool),
     AutoArgsChanged(String),
     /// The selected trigger turned on (`true`) or off (`false`).
     TriggerChanged(bool),
+    /// The active power profile changed (empty without a daemon).
+    ProfileChanged(String),
     /// Time to re-read the CPU governor.
     GovernorTick,
     /// Time to alternate the tray icon between red and its usual color.
@@ -187,6 +191,10 @@ struct ScxApp {
     journal_back: Page,
     tray_ok: bool,
     auto_trigger: AutoTrigger,
+    auto_profile: String,
+    auto_governor: String,
+    /// The last power profile reported while that trigger is selected.
+    active_profile: Option<String>,
     auto_scheduler: String,
     auto_mode: SchedMode,
     auto_use_args: bool,
@@ -278,6 +286,9 @@ impl ScxApp {
             journal_back: Page::Main,
             tray_ok: true,
             auto_trigger: settings.auto_trigger,
+            auto_profile: settings.auto_profile,
+            auto_governor: settings.auto_governor,
+            active_profile: None,
             auto_scheduler: settings.auto_scheduler,
             auto_mode: settings.auto_mode,
             auto_use_args: settings.auto_use_args,
@@ -364,6 +375,8 @@ impl ScxApp {
             use_custom_args: self.use_custom_args,
             custom_args: self.custom_args_input.clone(),
             auto_trigger: self.auto_trigger,
+            auto_profile: self.auto_profile.clone(),
+            auto_governor: self.auto_governor.clone(),
             auto_scheduler: self.auto_scheduler.clone(),
             auto_mode: self.auto_mode,
             auto_use_args: self.auto_use_args,
@@ -747,6 +760,8 @@ impl ScxApp {
                 fetch_task(self.inspected_scheduler())
             }
             Message::LoaderChanged(false) => {
+                // Checked against the last snapshot, before it is replaced.
+                self.interrupt_auto_session();
                 // Nothing is read here: any call to the loader would start it again.
                 let snap = AppSnapshot {
                     error_banner: Some("scx_loader stopped. Press Reconnect to start it.".into()),
@@ -767,6 +782,7 @@ impl ScxApp {
                 // The new trigger has not reported yet; hold until it does.
                 self.trigger_state = None;
                 self.governor_last = None;
+                self.active_profile = None;
                 // First use: start from what the main window has selected.
                 if trigger != AutoTrigger::Off && self.auto_scheduler.is_empty() {
                     self.auto_scheduler.clone_from(&self.selected_scheduler);
@@ -775,6 +791,30 @@ impl ScxApp {
                     self.auto_args_input.clone_from(&self.custom_args_input);
                 }
                 self.save_settings();
+                self.reconcile_auto()
+            }
+            Message::AutoValueSelected(value) => {
+                match self.auto_trigger {
+                    AutoTrigger::PowerProfile => {
+                        self.auto_profile = value;
+                        // The active profile is already known, so compare right away.
+                        self.trigger_state =
+                            self.active_profile.as_ref().map(|p| *p == self.auto_profile);
+                    }
+                    AutoTrigger::Governor => {
+                        self.auto_governor = value;
+                        // Wait for fresh readings of the newly picked governor.
+                        self.trigger_state = None;
+                        self.governor_last = None;
+                    }
+                    AutoTrigger::Off | AutoTrigger::GameMode => return Task::none(),
+                }
+                self.save_settings();
+                self.reconcile_auto()
+            }
+            Message::ProfileChanged(profile) => {
+                self.trigger_state = Some(profile == self.auto_profile);
+                self.active_profile = Some(profile);
                 self.reconcile_auto()
             }
             Message::AutoSchedulerSelected(sched) => self.set_and_save(|s| s.auto_scheduler = sched),
@@ -799,7 +839,7 @@ impl ScxApp {
                 Task::none()
             }
             Message::GovernorTick => {
-                let now = governor_is_performance().unwrap_or(false);
+                let now = governor_is(&self.auto_governor).unwrap_or(false);
                 // Only act on a reading that matches the one before it.
                 let steady = self.governor_last == Some(now);
                 self.governor_last = Some(now);

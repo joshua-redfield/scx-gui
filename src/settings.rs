@@ -14,6 +14,10 @@ pub struct Settings {
     pub use_custom_args: bool,
     pub custom_args: String,
     pub auto_trigger: AutoTrigger,
+    /// Power profile that turns auto-enable on.
+    pub auto_profile: String,
+    /// CPU governor that turns auto-enable on.
+    pub auto_governor: String,
     pub auto_scheduler: String,
     pub auto_mode: SchedMode,
     pub auto_use_args: bool,
@@ -31,6 +35,8 @@ impl Default for Settings {
             use_custom_args: false,
             custom_args: String::new(),
             auto_trigger: AutoTrigger::Off,
+            auto_profile: "performance".into(),
+            auto_governor: "performance".into(),
             auto_scheduler: String::new(),
             auto_mode: SchedMode::Auto,
             auto_use_args: false,
@@ -151,6 +157,8 @@ impl Settings {
                 "auto_trigger" => {
                     s.auto_trigger = AutoTrigger::from_key(value).unwrap_or(s.auto_trigger);
                 }
+                "auto_profile" if !value.is_empty() => s.auto_profile = value.to_string(),
+                "auto_governor" if !value.is_empty() => s.auto_governor = value.to_string(),
                 "auto_scheduler" => s.auto_scheduler = value.to_string(),
                 "auto_mode" => {
                     s.auto_mode = value.parse().map(SchedMode::from_u32).unwrap_or(s.auto_mode);
@@ -175,7 +183,7 @@ impl Settings {
         }
         let contents = format!(
             "minimize_to_tray={}\nui_mode={}\nscheduler={}\nmode={}\nuse_custom_args={}\ncustom_args={}\n\
-             auto_trigger={}\nauto_scheduler={}\nauto_mode={}\nauto_use_args={}\nauto_args={}\n",
+             auto_trigger={}\nauto_scheduler={}\nauto_mode={}\nauto_use_args={}\nauto_args={}\nauto_profile={}\nauto_governor={}\n",
             self.minimize_to_tray,
             self.ui_mode.label(),
             self.scheduler,
@@ -187,6 +195,8 @@ impl Settings {
             self.auto_mode as u32,
             self.auto_use_args,
             self.auto_args.replace(['\n', '\r'], " "),
+            self.auto_profile,
+            self.auto_governor,
         );
         let _ = write_atomically(&path, &contents);
     }

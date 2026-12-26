@@ -101,9 +101,9 @@ impl AutoTrigger {
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::GameMode => "GameMode is active",
-            Self::PowerProfile => "Power profile is Performance",
-            Self::Governor => "CPU governor is performance",
+            Self::GameMode => "GameMode",
+            Self::PowerProfile => "Power profile",
+            Self::Governor => "CPU governor",
         }
     }
 
@@ -131,11 +131,13 @@ impl std::fmt::Display for AutoTrigger {
 }
 
 /// Which auto-enable triggers this system can provide.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TriggerAvailability {
     pub gamemode: bool,
-    pub power_profile: bool,
-    pub governor: bool,
+    /// Power profiles the daemon offers; empty without one.
+    pub profiles: Vec<String>,
+    /// CPU governors that can be selected; empty without cpufreq.
+    pub governors: Vec<String>,
 }
 
 impl TriggerAvailability {
@@ -144,8 +146,8 @@ impl TriggerAvailability {
         match trigger {
             AutoTrigger::Off => true,
             AutoTrigger::GameMode => self.gamemode,
-            AutoTrigger::PowerProfile => self.power_profile,
-            AutoTrigger::Governor => self.governor,
+            AutoTrigger::PowerProfile => !self.profiles.is_empty(),
+            AutoTrigger::Governor => !self.governors.is_empty(),
         }
     }
 }

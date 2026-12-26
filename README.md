@@ -42,7 +42,7 @@ Pick a scheduler, choose a mode or enter custom arguments, and press **Start** (
 
 ### Auto-enable
 
-In **Settings**, choose a trigger (GameMode, Performance power profile or performance CPU governor), a scheduler, and a mode or arguments. The app must be running, so consider enabling start at login.
+In **Settings**, choose a trigger (GameMode, a power profile or a CPU governor), the profile or governor to watch for, a scheduler, and a mode or arguments. The app must be running, so consider enabling start at login.
 
 - A manual switch while the trigger is on is left in place.
 - Quitting restores the previous scheduler; logout, shutdown and `kill` do not.
