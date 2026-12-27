@@ -289,6 +289,15 @@ impl Default for AppSnapshot {
     }
 }
 
+/// Named custom arguments saved for one scheduler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preset {
+    pub scheduler: String,
+    pub name: String,
+    /// As typed, to be split like the args field.
+    pub args: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendCmd {
     Start { scheduler: String, mode: SchedMode },

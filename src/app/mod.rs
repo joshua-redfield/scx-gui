@@ -1,4 +1,5 @@
 mod auto;
+mod presets;
 mod subscriptions;
 mod ui;
 mod windowing;
@@ -9,6 +10,7 @@ use crate::journal::read_loader_journal;
 use crate::kernel::{governor_is, mismatch, read_kernel_status};
 use crate::settings::{Settings, autostart_enabled, set_autostart};
 use crate::state::{
+    Preset, 
     AppSnapshot, AutoTrigger, BackendCmd, SchedMode, TrayAction, TriggerAvailability, UiMode,
     split_args, status_text,
 };
@@ -23,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subscriptions::{SHOW_RX, TRAY_RX};
 use tokio::sync::mpsc as tokio_mpsc;
-use windowing::open_main_window;
+use windowing::{open_main_window, window_limits};
 
 /// Numbers tray updates, which are spawned and can arrive out of order.
 static TRAY_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -92,6 +94,20 @@ enum Message {
     ToggleWindow,
     ShowWindow,
     Quit,
+    OpenPresets,
+    ClosePresets,
+    /// The scheduler whose presets the Presets page shows.
+    PresetSchedulerSelected(String),
+    PresetNameChanged(String),
+    PresetArgsChanged(String),
+    SavePreset,
+    DeletePreset(String),
+    /// A preset was picked for the main args field.
+    PresetSelected(String),
+    /// A preset was picked for the auto-enable args field.
+    AutoPresetSelected(String),
+    /// The height a page's content wants, for the mode it was measured in.
+    ContentSized(Page, UiMode, f32),
     SnapshotReceived(u64, AppSnapshot),
     SysfsTick,
     SchedulerSelected(String),
@@ -107,6 +123,8 @@ enum Message {
     CloseError,
     /// A cursor or selection action in the read-only error text box.
     ErrorEditorAction(text_editor::Action),
+    /// Clears the failed command being shown on the error page.
+    DismissError,
     /// Copy the full error text to the clipboard.
     CopyError,
     /// Open the Journal page and read the loader's journal.
@@ -160,6 +178,7 @@ enum Page {
     Settings,
     Error,
     Journal,
+    Presets,
 }
 
 struct ScxApp {
@@ -174,6 +193,14 @@ struct ScxApp {
     minimize_to_tray: bool,
     ui_mode: UiMode,
     page: Page,
+    /// Measured content heights, so a page seen before opens at the right size.
+    heights: Vec<(Page, UiMode, f32)>,
+    presets: Vec<Preset>,
+    /// The Presets page form, and the page its Back button returns to.
+    preset_scheduler: String,
+    preset_name: String,
+    preset_args: String,
+    presets_back: Page,
     tray_handle: Arc<Mutex<Option<ksni::Handle<ScxTray>>>>,
     /// A kernel/loader disagreement not yet old enough to report, and when it was first seen.
     mismatch_seen: Option<(String, Instant)>,
@@ -237,7 +264,7 @@ impl ScxApp {
         let (main_window, open_task) = if START_MINIMIZED.load(Ordering::Relaxed) {
             (None, Task::none())
         } else {
-            let (id, task) = open_main_window(Page::Main, settings.ui_mode);
+            let (id, task) = open_main_window(window_limits(Page::Main, settings.ui_mode));
             (Some(id), task)
         };
 
@@ -275,6 +302,12 @@ impl ScxApp {
             minimize_to_tray: settings.minimize_to_tray,
             ui_mode: settings.ui_mode,
             page: Page::Main,
+            heights: Vec::new(),
+            presets: settings.presets,
+            preset_scheduler: String::new(),
+            preset_name: String::new(),
+            preset_args: String::new(),
+            presets_back: Page::Main,
             tray_handle,
             mismatch_seen: None,
             kernel_warning: None,
@@ -381,6 +414,7 @@ impl ScxApp {
             auto_mode: self.auto_mode,
             auto_use_args: self.auto_use_args,
             auto_args: self.auto_args_input.clone(),
+            presets: self.presets.clone(),
         }
         .save();
     }
@@ -499,6 +533,7 @@ impl ScxApp {
             let default_mode = snap.default_mode;
             let supported = Arc::clone(&snap.supported_schedulers);
             let by_trigger = self.run_by_trigger(snap);
+            let presets = self.presets.clone();
             // Two syncs can share a snapshot, so each is also numbered itself.
             let order = (seq, TRAY_SEQ.fetch_add(1, Ordering::Relaxed));
             tokio::spawn(async move {
@@ -510,6 +545,7 @@ impl ScxApp {
                         }
                         t.synced = order;
                         t.by_trigger = by_trigger;
+                        t.presets.clone_from(&presets);
                         t.current_scheduler.clone_from(&sched);
                         t.current_mode = mode;
                         t.current_args.clone_from(&args);
@@ -648,6 +684,43 @@ impl ScxApp {
                 None => self.show_window(),
             },
             Message::Quit => self.quit(),
+            Message::OpenPresets => self.open_presets(),
+            Message::ClosePresets => self.change_view(|s| s.page = s.presets_back),
+            Message::PresetSchedulerSelected(sched) => {
+                self.preset_scheduler = sched;
+                Task::none()
+            }
+            Message::PresetNameChanged(name) => {
+                self.preset_name = name;
+                Task::none()
+            }
+            Message::PresetArgsChanged(args) => {
+                self.preset_args = args;
+                Task::none()
+            }
+            Message::SavePreset => {
+                self.save_preset();
+                Task::none()
+            }
+            Message::DeletePreset(name) => {
+                self.delete_preset(&name);
+                Task::none()
+            }
+            Message::PresetSelected(name) => {
+                match self.picked_args(&self.selected_scheduler, &name, &self.custom_args_input) {
+                    Some(args) => self.set_and_save(|s| s.custom_args_input = args),
+                    None => Task::none(),
+                }
+            }
+            Message::AutoPresetSelected(name) => {
+                match self.picked_args(&self.auto_scheduler, &name, &self.auto_args_input) {
+                    Some(args) => self.set_and_save(|s| s.auto_args_input = args),
+                    None => Task::none(),
+                }
+            }
+            Message::ContentSized(page, ui_mode, height) => {
+                self.fit_content(page, ui_mode, height)
+            }
             Message::SnapshotReceived(seq, mut snap) => {
                 // A fetch that started earlier can finish later; never let it
                 // overwrite a newer result.
@@ -715,6 +788,18 @@ impl ScxApp {
                 Task::none()
             }
             Message::CopyError => iced::clipboard::write(self.error_content.text()),
+            Message::DismissError => {
+                // The tray stops blinking by itself on its next tick.
+                self.action_error = None;
+                // An unreachable loader or a kernel mismatch still applies, so show that next.
+                match self.current_error().map(str::to_owned) {
+                    Some(err) => {
+                        self.error_content = text_editor::Content::with_text(&err);
+                        Task::none()
+                    }
+                    None => self.change_view(|s| s.page = Page::Main),
+                }
+            }
             Message::OpenJournal => {
                 self.journal_back = self.page;
                 self.journal_content = text_editor::Content::with_text("Reading the journal...");

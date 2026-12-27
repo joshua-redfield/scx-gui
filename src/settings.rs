@@ -1,6 +1,6 @@
 //! Settings remembered between runs, stored as a small `key=value` file.
 
-use crate::state::{AutoTrigger, SchedMode, UiMode};
+use crate::state::{AutoTrigger, Preset, SchedMode, UiMode};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -22,6 +22,8 @@ pub struct Settings {
     pub auto_mode: SchedMode,
     pub auto_use_args: bool,
     pub auto_args: String,
+    /// Saved argument presets, one `preset=` line each.
+    pub presets: Vec<Preset>,
 }
 
 impl Default for Settings {
@@ -41,6 +43,7 @@ impl Default for Settings {
             auto_mode: SchedMode::Auto,
             auto_use_args: false,
             auto_args: String::new(),
+            presets: Vec::new(),
         }
     }
 }
@@ -167,6 +170,18 @@ impl Settings {
                     s.auto_use_args = value.parse().unwrap_or(s.auto_use_args);
                 }
                 "auto_args" => s.auto_args = value.to_string(),
+                "preset" => {
+                    let mut fields = value.splitn(3, '\t');
+                    if let (Some(scheduler), Some(name), Some(args)) =
+                        (fields.next(), fields.next(), fields.next())
+                    {
+                        s.presets.push(Preset {
+                            scheduler: scheduler.to_string(),
+                            name: name.to_string(),
+                            args: args.to_string(),
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -181,7 +196,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        let contents = format!(
+        let mut contents = format!(
             "minimize_to_tray={}\nui_mode={}\nscheduler={}\nmode={}\nuse_custom_args={}\ncustom_args={}\n\
              auto_trigger={}\nauto_scheduler={}\nauto_mode={}\nauto_use_args={}\nauto_args={}\nauto_profile={}\nauto_governor={}\n",
             self.minimize_to_tray,
@@ -198,6 +213,9 @@ impl Settings {
             self.auto_profile,
             self.auto_governor,
         );
+        for p in &self.presets {
+            contents.push_str(&format!("preset={}\t{}\t{}\n", p.scheduler, p.name, p.args));
+        }
         let _ = write_atomically(&path, &contents);
     }
 }

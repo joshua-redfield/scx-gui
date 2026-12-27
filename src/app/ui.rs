@@ -3,8 +3,7 @@
 use super::{Message, Page, ScxApp};
 use crate::state::{AutoTrigger, SchedMode, UiMode, join_args, mode_text, split_args};
 use iced::widget::{
-    button, checkbox, column, container, pick_list, radio, row, rule, text, text_editor,
-    text_input,
+    button, checkbox, column, container, pick_list, radio, row, rule, scrollable, sensor, text, text_editor, text_input,
 };
 use iced::{Element, Length, window};
 
@@ -17,11 +16,28 @@ impl ScxApp {
     /// Builds the window layout for the current page.
     pub(super) fn view(&self, _id: window::Id) -> Element<'_, Message> {
         match self.page {
-            Page::Main => self.main_view(),
-            Page::Settings => self.settings_view(),
+            // These three size the window; the others fill whatever size it has.
+            Page::Main => self.fitted(self.main_view()),
+            Page::Settings => self.fitted(self.settings_view()),
+            Page::Presets => self.fitted(self.presets_view()),
             Page::Error => self.error_view(),
             Page::Journal => self.journal_view(),
         }
+    }
+
+    /// Measures a page's natural height, scrolling it if the window cannot match.
+    fn fitted<'a>(&self, content: Element<'a, Message>) -> Element<'a, Message> {
+        let (page, ui_mode) = (self.page, self.ui_mode);
+        let measured = move |size: iced::Size| Message::ContentSized(page, ui_mode, size.height);
+        // The scrollable lets the content be taller than the window while it is measured,
+        // and the key makes a new page or mode report even if its height is unchanged.
+        scrollable(
+            sensor(content)
+                .key((page, ui_mode))
+                .on_show(measured)
+                .on_resize(measured),
+        )
+        .into()
     }
 
     /// The main page: status, scheduler controls and actions.
@@ -105,9 +121,17 @@ impl ScxApp {
         .placeholder("Select scheduler...");
 
         let args_or_mode: Element<'_, Message> = if self.use_custom_args {
-            text_input("Required, e.g. -k -c 0", &self.custom_args_input)
-                .on_input(Message::CustomArgsChanged)
-                .into()
+            column![
+                text_input("Required, e.g. -k -c 0", &self.custom_args_input)
+                    .on_input(Message::CustomArgsChanged),
+                self.preset_row(
+                    &self.selected_scheduler,
+                    &self.custom_args_input,
+                    Message::PresetSelected,
+                ),
+            ]
+            .spacing(8)
+            .into()
         } else {
             self.mode_radios()
         };
@@ -172,12 +196,14 @@ impl ScxApp {
         .into()
     }
 
-    /// One radio button per mode, with a `*` on modes the loader has configured.
+    /// One radio button per mode, with a `*` on modes a connected loader has configured.
     fn mode_radios(&self) -> Element<'_, Message> {
         SchedMode::ALL
             .iter()
             .fold(row![].spacing(10), |acc, &mode| {
-                let configured = self.snapshot.configured_modes.contains(&mode);
+                // Without a loader the list is a placeholder or out of date, so nothing is marked.
+                let configured =
+                    self.snapshot.connected && self.snapshot.configured_modes.contains(&mode);
                 let label = if configured {
                     format!("{} *", mode.label())
                 } else {
@@ -233,6 +259,21 @@ impl ScxApp {
         .spacing(10)
         .align_y(iced::Alignment::Center);
 
+        let mut buttons = row![
+            button("Copy").on_press(Message::CopyError),
+            button("Journal").on_press(Message::OpenJournal),
+        ]
+        .spacing(10);
+        // Only a failed command can be dismissed, and only while it is the text on screen.
+        let shown = self.error_content.text();
+        if self
+            .action_error
+            .as_deref()
+            .is_some_and(|e| e.trim_end() == shown.trim_end())
+        {
+            buttons = buttons.push(button("Dismiss").on_press(Message::DismissError));
+        }
+
         column![
             header,
             rule::horizontal(1),
@@ -240,11 +281,7 @@ impl ScxApp {
             text_editor(&self.error_content)
                 .on_action(Message::ErrorEditorAction)
                 .height(Length::Fill),
-            row![
-                button("Copy").on_press(Message::CopyError),
-                button("Journal").on_press(Message::OpenJournal),
-            ]
-            .spacing(10),
+            buttons,
         ]
         .spacing(12)
         .padding(16)
@@ -356,9 +393,17 @@ impl ScxApp {
         .align_y(iced::Alignment::Center);
 
         let args_or_mode: Element<'_, Message> = if self.auto_use_args {
-            text_input("Required, e.g. -k -c 0", &self.auto_args_input)
-                .on_input(Message::AutoArgsChanged)
-                .into()
+            column![
+                text_input("Required, e.g. -k -c 0", &self.auto_args_input)
+                    .on_input(Message::AutoArgsChanged),
+                self.preset_row(
+                    &self.auto_scheduler,
+                    &self.auto_args_input,
+                    Message::AutoPresetSelected,
+                ),
+            ]
+            .spacing(10)
+            .into()
         } else {
             SchedMode::ALL
                 .iter()

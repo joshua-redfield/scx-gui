@@ -7,6 +7,7 @@ use futures_util::SinkExt;
 use iced::{Subscription, stream, window};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc as tokio_mpsc;
 
 /// Time the tray icon spends in each half of its error blink.
@@ -43,6 +44,8 @@ impl ScxApp {
             })
         });
 
+        let signal_sub = Subscription::run(|| stream::channel(4, forward_signals));
+
         let theme_sub = iced::system::theme_changes().map(Message::SystemThemeChanged);
 
         // Only the selected trigger is watched, and it keeps running with the window hidden.
@@ -70,9 +73,31 @@ impl ScxApp {
             dbus_sub,
             tray_sub,
             show_sub,
+            signal_sub,
             theme_sub,
             trigger_sub,
         ])
+    }
+}
+
+/// Turns logout, `kill`, Ctrl+C and a closed terminal into a normal quit.
+async fn forward_signals(mut output: iced::futures::channel::mpsc::Sender<Message>) {
+    let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+        if output.send(Message::Quit).await.is_err() {
+            break;
+        }
     }
 }
 

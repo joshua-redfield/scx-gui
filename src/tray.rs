@@ -1,6 +1,6 @@
 use crate::state::{
-    APP_NAME, BackendCmd, NO_SCHEDULER, NO_SCHEDULER_TEXT, SchedMode, TrayAction, is_scheduler_running,
-    status_text,
+    APP_NAME, BackendCmd, NO_SCHEDULER, NO_SCHEDULER_TEXT, Preset, SchedMode, TrayAction,
+    is_scheduler_running, split_args, status_text,
 };
 use ksni::Icon;
 use ksni::menu::*;
@@ -15,6 +15,8 @@ pub struct ScxTray {
     pub default_scheduler: String,
     pub default_mode: SchedMode,
     pub supported_schedulers: Vec<String>,
+    /// Saved argument presets, sorted by scheduler and name.
+    pub presets: Vec<Preset>,
     /// Set on every other blink while there is an error, to turn the icon red.
     pub flash_red: bool,
     /// Whether an auto-enable trigger is what has the scheduler running.
@@ -44,6 +46,7 @@ impl ScxTray {
             default_scheduler: NO_SCHEDULER.into(),
             default_mode: SchedMode::Auto,
             supported_schedulers: Vec::new(),
+            presets: Vec::new(),
             flash_red: false,
             by_trigger: false,
             synced: (0, 0),
@@ -217,6 +220,32 @@ impl ksni::Tray for ScxTray {
             })
             .collect();
 
+        let preset_items: Vec<MenuItem<Self>> = self
+            .presets
+            .iter()
+            .filter(|p| self.supported_schedulers.contains(&p.scheduler))
+            .map(|preset| {
+                let scheduler = preset.scheduler.clone();
+                let args = split_args(&preset.args).unwrap_or_default();
+                CheckmarkItem {
+                    // A lone underscore would be taken as a keyboard shortcut marker.
+                    label: format!("{}: {}", preset.scheduler, preset.name).replace('_', "__"),
+                    checked: self.current_scheduler == scheduler && self.current_args == args,
+                    enabled: !args.is_empty(),
+                    activate: Box::new(move |this: &mut Self| {
+                        let cmd = BackendCmd::launch_with_args(
+                            this.has_active_scheduler(),
+                            scheduler.clone(),
+                            args.clone(),
+                        );
+                        this.send(TrayAction::Cmd(cmd));
+                    }),
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect();
+
         let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
                 label: active_label,
@@ -256,6 +285,19 @@ impl ksni::Tray for ScxTray {
             }
             .into(),
         ];
+
+        // Sits with the other pickers, after Mode, once there is something to pick.
+        if !preset_items.is_empty() {
+            items.insert(
+                4,
+                SubMenu {
+                    label: "Presets".into(),
+                    submenu: preset_items,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
 
         // Only offered when the loader's config actually names a default.
         if self.has_default() {
