@@ -15,6 +15,8 @@ pub struct ScxTray {
     pub default_scheduler: String,
     pub default_mode: SchedMode,
     pub supported_schedulers: Vec<String>,
+    /// Whether the loader answered the last read.
+    pub connected: bool,
     /// Saved argument presets, sorted by scheduler and name.
     pub presets: Vec<Preset>,
     /// Set on every other blink while there is an error, to turn the icon red.
@@ -46,6 +48,7 @@ impl ScxTray {
             default_scheduler: NO_SCHEDULER.into(),
             default_mode: SchedMode::Auto,
             supported_schedulers: Vec::new(),
+            connected: false,
             presets: Vec::new(),
             flash_red: false,
             by_trigger: false,
@@ -207,6 +210,10 @@ impl ksni::Tray for ScxTray {
                     label: sched_name.clone(),
                     checked: is_running,
                     activate: Box::new(move |this: &mut Self| {
+                        // Already running: relaunching it would drop any custom arguments.
+                        if this.connected && this.current_scheduler == sched_name {
+                            return;
+                        }
                         let cmd = BackendCmd::launch(
                             this.has_active_scheduler(),
                             sched_name.clone(),

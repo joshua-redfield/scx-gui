@@ -255,6 +255,8 @@ pub struct AppSnapshot {
     pub supported_schedulers: Arc<Vec<String>>,
     pub configured_modes: Vec<SchedMode>,
     pub mode_args: Vec<(SchedMode, Vec<String>)>,
+    /// The scheduler that `configured_modes` and `mode_args` were read for.
+    pub inspected: Option<String>,
     pub kernel_status: KernelExtStatus,
 }
 
@@ -284,6 +286,7 @@ impl Default for AppSnapshot {
             supported_schedulers: Arc::new(Vec::new()),
             configured_modes: vec![SchedMode::Auto],
             mode_args: Vec::new(),
+            inspected: None,
             kernel_status: KernelExtStatus::default(),
         }
     }

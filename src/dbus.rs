@@ -284,6 +284,7 @@ pub async fn fetch_snapshot(inspected_sched: Option<&str>) -> AppSnapshot {
 
     if let Some(target) = target {
         read_mode_info(&proxy, target, &mut snap).await;
+        snap.inspected = Some(target.to_string());
     }
 
     snap

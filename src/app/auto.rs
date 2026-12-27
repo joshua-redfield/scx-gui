@@ -151,7 +151,8 @@ impl ScxApp {
             (None, _) => "Checking trigger...".into(),
             (Some(false), _) => "Trigger off".into(),
             (Some(true), Some(a)) if !a.interrupted => {
-                format!("Trigger on: {}", self.auto_scheduler)
+                // What is running, which the picker may have moved on from.
+                format!("Trigger on: {}", a.scheduler)
             }
             (Some(true), _) => "Waiting for loader".into(),
         }

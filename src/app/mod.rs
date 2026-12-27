@@ -533,6 +533,7 @@ impl ScxApp {
             let default_mode = snap.default_mode;
             let supported = Arc::clone(&snap.supported_schedulers);
             let by_trigger = self.run_by_trigger(snap);
+            let connected = snap.connected;
             let presets = self.presets.clone();
             // Two syncs can share a snapshot, so each is also numbered itself.
             let order = (seq, TRAY_SEQ.fetch_add(1, Ordering::Relaxed));
@@ -545,6 +546,7 @@ impl ScxApp {
                         }
                         t.synced = order;
                         t.by_trigger = by_trigger;
+                        t.connected = connected;
                         t.presets.clone_from(&presets);
                         t.current_scheduler.clone_from(&sched);
                         t.current_mode = mode;
@@ -741,7 +743,11 @@ impl ScxApp {
                         .clone_from(&self.snapshot.default_scheduler);
                     snap.default_mode = self.snapshot.default_mode;
                 }
-                let refetch = self.follow_snapshot(&snap);
+                // The picker may have changed while this was being read.
+                let refetch = self.follow_snapshot(&snap).or_else(|| {
+                    self.inspected_scheduler()
+                        .filter(|s| snap.connected && snap.inspected.as_ref() != Some(s))
+                });
                 self.sync_tray(&snap, seq);
                 self.snapshot = snap;
                 let reconcile = self.reconcile_auto();
@@ -758,7 +764,12 @@ impl ScxApp {
             Message::SchedulerSelected(sched) => {
                 self.selected_scheduler.clone_from(&sched);
                 self.save_settings();
-                fetch_task(Some(sched))
+                // Reading from a stopped loader would start it; Reconnect loads this later.
+                if self.snapshot.connected {
+                    fetch_task(Some(sched))
+                } else {
+                    Task::none()
+                }
             }
             Message::ModeSelected(mode) => self.set_and_save(|s| s.selected_mode = mode),
             Message::ToggleCustomArgs(enabled) => {
@@ -863,6 +874,10 @@ impl ScxApp {
                 Task::none()
             }
             Message::AutoTriggerSelected(trigger) => {
+                // Picking the same one again must keep its state: its watcher won't repeat itself.
+                if trigger == self.auto_trigger {
+                    return Task::none();
+                }
                 self.auto_trigger = trigger;
                 // The new trigger has not reported yet; hold until it does.
                 self.trigger_state = None;
