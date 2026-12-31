@@ -69,6 +69,11 @@ pub fn split_args(input: &str) -> Option<Vec<String>> {
     quote.is_none().then_some(args)
 }
 
+/// The arguments `input` holds, if it is complete and not blank.
+pub fn usable_args(input: &str) -> Option<Vec<String>> {
+    split_args(input).filter(|args| !args.is_empty())
+}
+
 /// Joins arguments for display, quoting any that `split_args` would otherwise change.
 pub fn join_args(args: &[String]) -> String {
     let quoted: Vec<String> = args

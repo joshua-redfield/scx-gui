@@ -3,6 +3,7 @@
 use super::{Message, Page, ScxApp};
 use crate::state::{AutoTrigger, SchedMode, UiMode, join_args, mode_text, split_args};
 use iced::widget::{
+    Row,
     button, checkbox, column, container, pick_list, radio, row, rule, scrollable, sensor, text, text_editor, text_input,
 };
 use iced::{Element, Length, window};
@@ -10,6 +11,13 @@ use iced::{Element, Length, window};
 /// Renders a "Label: value" row for the status card.
 fn status_line(label: &str, value: impl std::fmt::Display) -> Element<'static, Message> {
     text(format!("{label}: {value}")).into()
+}
+
+/// The top row of every page but Main: a Back button and the title.
+pub(super) fn page_header(title: &str, back: Message) -> Row<'_, Message> {
+    row![button("← Back").on_press(back), text(title).size(20)]
+        .spacing(10)
+        .align_y(iced::Alignment::Center)
 }
 
 impl ScxApp {
@@ -111,29 +119,16 @@ impl ScxApp {
     /// The Scheduler Control card: picker, mode or args, actions, resolved args.
     fn control_card(&self) -> Element<'_, Message> {
         let has_selection = !self.selected_scheduler.is_empty();
-        let selected_option = has_selection.then_some(&self.selected_scheduler);
-
-        let sched_picker = pick_list(
-            self.snapshot.supported_schedulers.as_slice(),
-            selected_option,
-            Message::SchedulerSelected,
-        )
-        .placeholder("Select scheduler...");
-
-        let args_or_mode: Element<'_, Message> = if self.use_custom_args {
-            column![
-                text_input("Required, e.g. -k -c 0", &self.custom_args_input)
-                    .on_input(Message::CustomArgsChanged),
-                self.preset_row(
-                    &self.selected_scheduler,
-                    &self.custom_args_input,
-                    Message::PresetSelected,
-                ),
-            ]
-            .spacing(8)
-            .into()
+        let args_or_mode = if self.use_custom_args {
+            self.args_field(
+                &self.custom_args_input,
+                &self.selected_scheduler,
+                Message::CustomArgsChanged,
+                Message::PresetSelected,
+                8,
+            )
         } else {
-            self.mode_radios()
+            self.mode_radios(self.selected_mode, Message::ModeSelected, true)
         };
 
         // The button row stays a fixed height; errors get their own page instead of
@@ -155,7 +150,10 @@ impl ScxApp {
 
         let control_col = column![
             text("Scheduler Control").size(15),
-            row![text("Scheduler:"), sched_picker]
+            row![
+                text("Scheduler:"),
+                self.scheduler_picker(&self.selected_scheduler, Message::SchedulerSelected),
+            ]
                 .spacing(10)
                 .align_y(iced::Alignment::Center),
             checkbox(self.use_custom_args)
@@ -196,22 +194,60 @@ impl ScxApp {
         .into()
     }
 
-    /// One radio button per mode, with a `*` on modes a connected loader has configured.
-    fn mode_radios(&self) -> Element<'_, Message> {
+    /// One radio button per mode. `mark` adds a `*` to modes a connected loader has configured.
+    fn mode_radios(
+        &self,
+        selected: SchedMode,
+        on_select: fn(SchedMode) -> Message,
+        mark: bool,
+    ) -> Element<'_, Message> {
         SchedMode::ALL
             .iter()
             .fold(row![].spacing(10), |acc, &mode| {
                 // Without a loader the list is a placeholder or out of date, so nothing is marked.
-                let configured =
-                    self.snapshot.connected && self.snapshot.configured_modes.contains(&mode);
+                let configured = mark
+                    && self.snapshot.connected
+                    && self.snapshot.configured_modes.contains(&mode);
                 let label = if configured {
                     format!("{} *", mode.label())
                 } else {
                     mode.label().to_string()
                 };
-                acc.push(radio(label, mode, Some(self.selected_mode), Message::ModeSelected))
+                acc.push(radio(label, mode, Some(selected), on_select))
             })
             .into()
+    }
+
+    /// The dropdown of installed schedulers; an empty `selected` shows the placeholder.
+    pub(super) fn scheduler_picker<'a>(
+        &'a self,
+        selected: &'a String,
+        on_select: fn(String) -> Message,
+    ) -> Element<'a, Message> {
+        pick_list(
+            self.snapshot.supported_schedulers.as_slice(),
+            (!selected.is_empty()).then_some(selected),
+            on_select,
+        )
+        .placeholder("Select scheduler...")
+        .into()
+    }
+
+    /// The custom-args field with its preset picker below.
+    fn args_field<'a>(
+        &'a self,
+        args: &'a str,
+        scheduler: &'a str,
+        on_input: fn(String) -> Message,
+        on_pick: fn(String) -> Message,
+        spacing: u32,
+    ) -> Element<'a, Message> {
+        column![
+            text_input("Required, e.g. -k -c 0", args).on_input(on_input),
+            self.preset_row(scheduler, args, on_pick),
+        ]
+        .spacing(spacing)
+        .into()
     }
 
     /// The Start / Apply / Stop / Restart buttons, plus Default when the loader has one.
@@ -252,12 +288,7 @@ impl ScxApp {
 
     /// The error page: the full message in a read-only, copyable text box.
     fn error_view(&self) -> Element<'_, Message> {
-        let header = row![
-            button("← Back").on_press(Message::CloseError),
-            text("Error").size(20),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
+        let header = page_header("Error", Message::CloseError);
 
         let mut buttons = row![
             button("Copy").on_press(Message::CopyError),
@@ -290,12 +321,7 @@ impl ScxApp {
 
     /// The journal page: the loader's newest log lines in a read-only text box.
     fn journal_view(&self) -> Element<'_, Message> {
-        let header = row![
-            button("← Back").on_press(Message::CloseJournal),
-            text("scx_loader Journal").size(20),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
+        let header = page_header("scx_loader Journal", Message::CloseJournal);
 
         column![
             header,
@@ -318,16 +344,12 @@ impl ScxApp {
 
     /// The settings page: interface mode, tray and login behavior, and auto-enable.
     fn settings_view(&self) -> Element<'_, Message> {
-        let header = row![
-            button("← Back").on_press(Message::CloseSettings),
-            text("Settings").size(20),
-            // Like the main header: status on the right, and no added window height.
+        // Like the main header: status on the right, and no added window height.
+        let header = page_header("Settings", Message::CloseSettings).push(
             text(format!("● {}", self.settings_status()))
                 .width(Length::Fill)
                 .align_x(iced::alignment::Horizontal::Right),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
+        );
 
         let ui_mode_picker = pick_list(UiMode::ALL, Some(self.ui_mode), Message::UiModeSelected);
 
@@ -376,15 +398,9 @@ impl ScxApp {
             trigger_row = trigger_row.push(text("is active"));
         }
 
-        let selected = (!self.auto_scheduler.is_empty()).then_some(&self.auto_scheduler);
         let scheduler_row = row![
             text("Scheduler:"),
-            pick_list(
-                self.snapshot.supported_schedulers.as_slice(),
-                selected,
-                Message::AutoSchedulerSelected,
-            )
-            .placeholder("Select scheduler..."),
+            self.scheduler_picker(&self.auto_scheduler, Message::AutoSchedulerSelected),
             checkbox(self.auto_use_args)
                 .label("Custom args")
                 .on_toggle(Message::AutoToggleArgs),
@@ -392,30 +408,16 @@ impl ScxApp {
         .spacing(10)
         .align_y(iced::Alignment::Center);
 
-        let args_or_mode: Element<'_, Message> = if self.auto_use_args {
-            column![
-                text_input("Required, e.g. -k -c 0", &self.auto_args_input)
-                    .on_input(Message::AutoArgsChanged),
-                self.preset_row(
-                    &self.auto_scheduler,
-                    &self.auto_args_input,
-                    Message::AutoPresetSelected,
-                ),
-            ]
-            .spacing(10)
-            .into()
+        let args_or_mode = if self.auto_use_args {
+            self.args_field(
+                &self.auto_args_input,
+                &self.auto_scheduler,
+                Message::AutoArgsChanged,
+                Message::AutoPresetSelected,
+                10,
+            )
         } else {
-            SchedMode::ALL
-                .iter()
-                .fold(row![].spacing(10), |acc, &mode| {
-                    acc.push(radio(
-                        mode.label(),
-                        mode,
-                        Some(self.auto_mode),
-                        Message::AutoModeSelected,
-                    ))
-                })
-                .into()
+            self.mode_radios(self.auto_mode, Message::AutoModeSelected, false)
         };
 
         column![

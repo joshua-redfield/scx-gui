@@ -1,7 +1,8 @@
 //! Argument presets: saving, picking and the page that manages them.
 
+use super::ui::page_header;
 use super::{Message, Page, ScxApp};
-use crate::state::{Preset, split_args};
+use crate::state::{Preset, split_args, usable_args};
 use iced::widget::{button, column, pick_list, row, rule, text, text_input};
 use iced::{Element, Length, Task};
 
@@ -49,7 +50,7 @@ impl ScxApp {
         !self.preset_scheduler.is_empty()
             && !self.preset_name.trim().is_empty()
             && !self.preset_name.trim().eq_ignore_ascii_case(NO_PRESET)
-            && split_args(&self.preset_args).is_some_and(|args| !args.is_empty())
+            && usable_args(&self.preset_args).is_some()
     }
 
     /// Saves the form, replacing a preset of the same name for that scheduler.
@@ -114,22 +115,11 @@ impl ScxApp {
 
     /// The Presets page: one scheduler's presets, and a form to add another.
     pub(super) fn presets_view(&self) -> Element<'_, Message> {
-        let header = row![
-            button("← Back").on_press(Message::ClosePresets),
-            text("Argument Presets").size(20),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
+        let header = page_header("Argument Presets", Message::ClosePresets);
 
-        let selected = (!self.preset_scheduler.is_empty()).then_some(&self.preset_scheduler);
         let scheduler_row = row![
             text("Scheduler:"),
-            pick_list(
-                self.snapshot.supported_schedulers.as_slice(),
-                selected,
-                Message::PresetSchedulerSelected,
-            )
-            .placeholder("Select scheduler..."),
+            self.scheduler_picker(&self.preset_scheduler, Message::PresetSchedulerSelected),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
@@ -183,5 +173,47 @@ impl ScxApp {
         .spacing(10)
         .padding(16)
         .into()
+    }
+
+    /// Handles the preset messages.
+    pub(super) fn update_presets(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::OpenPresets => self.open_presets(),
+            Message::ClosePresets => self.change_view(|s| s.page = s.presets_back),
+            Message::PresetSchedulerSelected(sched) => {
+                self.preset_scheduler = sched;
+                Task::none()
+            }
+            Message::PresetNameChanged(name) => {
+                self.preset_name = name;
+                Task::none()
+            }
+            Message::PresetArgsChanged(args) => {
+                self.preset_args = args;
+                Task::none()
+            }
+            Message::SavePreset => {
+                self.save_preset();
+                Task::none()
+            }
+            Message::DeletePreset(name) => {
+                self.delete_preset(&name);
+                Task::none()
+            }
+            Message::PresetSelected(name) => {
+                match self.picked_args(&self.selected_scheduler, &name, &self.custom_args_input) {
+                    Some(args) => self.set_and_save(|s| s.custom_args_input = args),
+                    None => Task::none(),
+                }
+            }
+            Message::AutoPresetSelected(name) => {
+                match self.picked_args(&self.auto_scheduler, &name, &self.auto_args_input) {
+                    Some(args) => self.set_and_save(|s| s.auto_args_input = args),
+                    None => Task::none(),
+                }
+            }
+            // `update` only passes on the messages listed above.
+            _ => Task::none(),
+        }
     }
 }

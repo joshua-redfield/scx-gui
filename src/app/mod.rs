@@ -7,12 +7,12 @@ mod windowing;
 
 use crate::dbus::{Instance, claim_instance, execute_cmd, fetch_snapshot, probe_triggers};
 use crate::journal::read_loader_journal;
-use crate::kernel::{governor_is, mismatch, read_kernel_status};
+use crate::kernel::{mismatch, read_kernel_status};
 use crate::settings::{Settings, autostart_enabled, set_autostart};
 use crate::state::{
     Preset, 
     AppSnapshot, AutoTrigger, BackendCmd, SchedMode, TrayAction, TriggerAvailability, UiMode,
-    split_args, status_text,
+    split_args, status_text, usable_args,
 };
 use crate::tray::ScxTray;
 use auto::AutoSession;
@@ -32,6 +32,18 @@ static TRAY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Counts fetches as they start, so results can be told apart by age.
 static FETCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Applies a text box action unless it would edit: selecting and scrolling still work.
+fn perform_read_only(content: &mut text_editor::Content, action: text_editor::Action) {
+    if !action.is_edit() {
+        content.perform(action);
+    }
+}
+
+/// Numbers a new snapshot, so an older one can never replace a newer one.
+fn next_fetch_seq() -> u64 {
+    FETCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 /// How long the kernel and loader must disagree before warning, to ride out switches.
 const MISMATCH_GRACE: Duration = Duration::from_secs(5);
@@ -59,7 +71,7 @@ fn fetch_task(inspected: Option<String>) -> Task<Message> {
     Task::perform(
         async move {
             // Numbered when it starts: a later-started fetch always outranks an earlier one.
-            let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            let seq = next_fetch_seq();
             (seq, fetch_snapshot(inspected.as_deref()).await)
         },
         |(seq, snap)| Message::SnapshotReceived(seq, snap),
@@ -371,6 +383,11 @@ impl ScxApp {
         )
     }
 
+    /// The tray's handle, once it is up.
+    fn tray(&self) -> Option<ksni::Handle<ScxTray>> {
+        self.tray_handle.lock().ok().and_then(|g| g.clone())
+    }
+
     /// Splits the custom-args text into separate arguments.
     fn parse_args(&self) -> Vec<String> {
         split_args(&self.custom_args_input).unwrap_or_default()
@@ -378,7 +395,7 @@ impl ScxApp {
 
     /// Whether custom args are enabled but blank or unfinished, so there is nothing to launch with.
     fn args_missing(&self) -> bool {
-        self.use_custom_args && self.parse_args().is_empty()
+        self.use_custom_args && usable_args(&self.custom_args_input).is_none()
     }
 
     /// Start or switch to the selected scheduler, with custom args if enabled.
@@ -476,8 +493,7 @@ impl ScxApp {
     fn blink_tray(&mut self) {
         self.tray_red = !self.tray_red && self.current_error().is_some();
         let flash_red = self.tray_red;
-        let handle = self.tray_handle.lock().ok().and_then(|g| g.clone());
-        if let Some(handle) = handle {
+        if let Some(handle) = self.tray() {
             tokio::spawn(async move {
                 handle.update(move |t| t.flash_red = flash_red).await;
             });
@@ -524,8 +540,7 @@ impl ScxApp {
 
     /// Pushes a snapshot to the tray; `seq` is its fetch number, so late updates are ignored.
     fn sync_tray(&self, snap: &AppSnapshot, seq: u64) {
-        let handle_opt = self.tray_handle.lock().ok().and_then(|g| g.clone());
-        if let Some(handle) = handle_opt {
+        if let Some(handle) = self.tray() {
             let sched = snap.current_scheduler.clone();
             let mode = snap.current_mode;
             let args = snap.current_args.clone();
@@ -547,7 +562,7 @@ impl ScxApp {
                         t.synced = order;
                         t.by_trigger = by_trigger;
                         t.connected = connected;
-                        t.presets.clone_from(&presets);
+                        t.presets = presets;
                         t.current_scheduler.clone_from(&sched);
                         t.current_mode = mode;
                         t.current_args.clone_from(&args);
@@ -579,7 +594,7 @@ impl ScxApp {
                 let res = tokio::time::timeout(COMMAND_TIMEOUT, execute_cmd(cmd))
                     .await
                     .unwrap_or_else(|_| Err("scx_loader did not answer in time".into()));
-                let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                let seq = next_fetch_seq();
                 let snap =
                     tokio::time::timeout(READBACK_TIMEOUT, fetch_snapshot(inspected.as_deref()))
                         .await
@@ -686,40 +701,15 @@ impl ScxApp {
                 None => self.show_window(),
             },
             Message::Quit => self.quit(),
-            Message::OpenPresets => self.open_presets(),
-            Message::ClosePresets => self.change_view(|s| s.page = s.presets_back),
-            Message::PresetSchedulerSelected(sched) => {
-                self.preset_scheduler = sched;
-                Task::none()
-            }
-            Message::PresetNameChanged(name) => {
-                self.preset_name = name;
-                Task::none()
-            }
-            Message::PresetArgsChanged(args) => {
-                self.preset_args = args;
-                Task::none()
-            }
-            Message::SavePreset => {
-                self.save_preset();
-                Task::none()
-            }
-            Message::DeletePreset(name) => {
-                self.delete_preset(&name);
-                Task::none()
-            }
-            Message::PresetSelected(name) => {
-                match self.picked_args(&self.selected_scheduler, &name, &self.custom_args_input) {
-                    Some(args) => self.set_and_save(|s| s.custom_args_input = args),
-                    None => Task::none(),
-                }
-            }
-            Message::AutoPresetSelected(name) => {
-                match self.picked_args(&self.auto_scheduler, &name, &self.auto_args_input) {
-                    Some(args) => self.set_and_save(|s| s.auto_args_input = args),
-                    None => Task::none(),
-                }
-            }
+            message @ (Message::OpenPresets
+            | Message::ClosePresets
+            | Message::PresetSchedulerSelected(_)
+            | Message::PresetNameChanged(_)
+            | Message::PresetArgsChanged(_)
+            | Message::SavePreset
+            | Message::DeletePreset(_)
+            | Message::PresetSelected(_)
+            | Message::AutoPresetSelected(_)) => self.update_presets(message),
             Message::ContentSized(page, ui_mode, height) => {
                 self.fit_content(page, ui_mode, height)
             }
@@ -793,9 +783,7 @@ impl ScxApp {
             Message::CloseError => self.change_view(|s| s.page = Page::Main),
             Message::ErrorEditorAction(action) => {
                 // Read-only: allow selecting and scrolling, but not editing.
-                if !action.is_edit() {
-                    self.error_content.perform(action);
-                }
+                perform_read_only(&mut self.error_content, action);
                 Task::none()
             }
             Message::CopyError => iced::clipboard::write(self.error_content.text()),
@@ -832,9 +820,7 @@ impl ScxApp {
                 Task::none()
             }
             Message::JournalEditorAction(action) => {
-                if !action.is_edit() {
-                    self.journal_content.perform(action);
-                }
+                perform_read_only(&mut self.journal_content, action);
                 Task::none()
             }
             Message::CopyJournal => iced::clipboard::write(self.journal_content.text()),
@@ -865,64 +851,20 @@ impl ScxApp {
                     ..Default::default()
                 };
                 // Numbered like a fetch, so one still in flight cannot undo this.
-                let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                let seq = next_fetch_seq();
                 self.update(Message::SnapshotReceived(seq, snap))
             }
             Message::CommandDone(res, snap) => self.finish_command(res, snap),
-            Message::TriggersProbed(found) => {
-                self.triggers = found;
-                Task::none()
-            }
-            Message::AutoTriggerSelected(trigger) => {
-                // Picking the same one again must keep its state: its watcher won't repeat itself.
-                if trigger == self.auto_trigger {
-                    return Task::none();
-                }
-                self.auto_trigger = trigger;
-                // The new trigger has not reported yet; hold until it does.
-                self.trigger_state = None;
-                self.governor_last = None;
-                self.active_profile = None;
-                // First use: start from what the main window has selected.
-                if trigger != AutoTrigger::Off && self.auto_scheduler.is_empty() {
-                    self.auto_scheduler.clone_from(&self.selected_scheduler);
-                    self.auto_mode = self.selected_mode;
-                    self.auto_use_args = self.use_custom_args;
-                    self.auto_args_input.clone_from(&self.custom_args_input);
-                }
-                self.save_settings();
-                self.reconcile_auto()
-            }
-            Message::AutoValueSelected(value) => {
-                match self.auto_trigger {
-                    AutoTrigger::PowerProfile => {
-                        self.auto_profile = value;
-                        // The active profile is already known, so compare right away.
-                        self.trigger_state =
-                            self.active_profile.as_ref().map(|p| *p == self.auto_profile);
-                    }
-                    AutoTrigger::Governor => {
-                        self.auto_governor = value;
-                        // Wait for fresh readings of the newly picked governor.
-                        self.trigger_state = None;
-                        self.governor_last = None;
-                    }
-                    AutoTrigger::Off | AutoTrigger::GameMode => return Task::none(),
-                }
-                self.save_settings();
-                self.reconcile_auto()
-            }
-            Message::ProfileChanged(profile) => {
-                self.trigger_state = Some(profile == self.auto_profile);
-                self.active_profile = Some(profile);
-                self.reconcile_auto()
-            }
-            Message::AutoSchedulerSelected(sched) => self.set_and_save(|s| s.auto_scheduler = sched),
-            Message::AutoModeSelected(mode) => self.set_and_save(|s| s.auto_mode = mode),
-            Message::AutoToggleArgs(on) => self.set_and_save(|s| s.auto_use_args = on),
-            Message::AutoArgsChanged(val) => {
-                self.set_and_save_later(|s| s.auto_args_input = val)
-            }
+            message @ (Message::TriggersProbed(_)
+            | Message::AutoTriggerSelected(_)
+            | Message::AutoValueSelected(_)
+            | Message::ProfileChanged(_)
+            | Message::AutoSchedulerSelected(_)
+            | Message::AutoModeSelected(_)
+            | Message::AutoToggleArgs(_)
+            | Message::AutoArgsChanged(_)
+            | Message::TriggerChanged(_)
+            | Message::GovernorTick) => self.update_auto(message),
             Message::SaveDue(generation) => {
                 // A later keystroke has its own save on the way.
                 if generation == self.save_generation {
@@ -930,25 +872,9 @@ impl ScxApp {
                 }
                 Task::none()
             }
-            Message::TriggerChanged(active) => {
-                self.trigger_state = Some(active);
-                self.reconcile_auto()
-            }
             Message::BlinkTick => {
                 self.blink_tray();
                 Task::none()
-            }
-            Message::GovernorTick => {
-                let now = governor_is(&self.auto_governor).unwrap_or(false);
-                // Only act on a reading that matches the one before it.
-                let steady = self.governor_last == Some(now);
-                self.governor_last = Some(now);
-                if steady && self.trigger_state != Some(now) {
-                    self.trigger_state = Some(now);
-                    self.reconcile_auto()
-                } else {
-                    Task::none()
-                }
             }
             Message::ToggleAutostart(on) => {
                 match set_autostart(on) {

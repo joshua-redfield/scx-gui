@@ -1,7 +1,8 @@
 //! Auto-enable: starts a chosen scheduler while a trigger is on and puts the old one back.
 
 use super::{Message, ScxApp};
-use crate::state::{AppSnapshot, AutoTrigger, BackendCmd, SchedMode, split_args};
+use crate::kernel::governor_is;
+use crate::state::{AppSnapshot, AutoTrigger, BackendCmd, SchedMode, split_args, usable_args};
 use iced::Task;
 
 /// What was running before auto-enable took over, so it can be put back.
@@ -48,9 +49,8 @@ impl ScxApp {
         }
         let running = self.snapshot.is_running();
         if self.auto_use_args {
-            let args = split_args(&self.auto_args_input).unwrap_or_default();
-            (!args.is_empty())
-                .then(|| BackendCmd::launch_with_args(running, self.auto_scheduler.clone(), args))
+            usable_args(&self.auto_args_input)
+                .map(|args| BackendCmd::launch_with_args(running, self.auto_scheduler.clone(), args))
         } else {
             Some(BackendCmd::launch(running, self.auto_scheduler.clone(), self.auto_mode))
         }
@@ -210,6 +210,84 @@ impl ScxApp {
                 self.sync_tray(&self.snapshot, self.applied_fetch);
                 restore.map_or_else(Task::none, |cmd| self.run_backend_cmd(cmd))
             }
+            _ => Task::none(),
+        }
+    }
+
+    /// Handles the auto-enable and trigger messages.
+    pub(super) fn update_auto(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TriggersProbed(found) => {
+                self.triggers = found;
+                Task::none()
+            }
+            Message::AutoTriggerSelected(trigger) => {
+                // Picking the same one again must keep its state: its watcher won't repeat itself.
+                if trigger == self.auto_trigger {
+                    return Task::none();
+                }
+                self.auto_trigger = trigger;
+                // The new trigger has not reported yet; hold until it does.
+                self.trigger_state = None;
+                self.governor_last = None;
+                self.active_profile = None;
+                // First use: start from what the main window has selected.
+                if trigger != AutoTrigger::Off && self.auto_scheduler.is_empty() {
+                    self.auto_scheduler.clone_from(&self.selected_scheduler);
+                    self.auto_mode = self.selected_mode;
+                    self.auto_use_args = self.use_custom_args;
+                    self.auto_args_input.clone_from(&self.custom_args_input);
+                }
+                self.save_settings();
+                self.reconcile_auto()
+            }
+            Message::AutoValueSelected(value) => {
+                match self.auto_trigger {
+                    AutoTrigger::PowerProfile => {
+                        self.auto_profile = value;
+                        // The active profile is already known, so compare right away.
+                        self.trigger_state =
+                            self.active_profile.as_ref().map(|p| *p == self.auto_profile);
+                    }
+                    AutoTrigger::Governor => {
+                        self.auto_governor = value;
+                        // Wait for fresh readings of the newly picked governor.
+                        self.trigger_state = None;
+                        self.governor_last = None;
+                    }
+                    AutoTrigger::Off | AutoTrigger::GameMode => return Task::none(),
+                }
+                self.save_settings();
+                self.reconcile_auto()
+            }
+            Message::ProfileChanged(profile) => {
+                self.trigger_state = Some(profile == self.auto_profile);
+                self.active_profile = Some(profile);
+                self.reconcile_auto()
+            }
+            Message::AutoSchedulerSelected(sched) => self.set_and_save(|s| s.auto_scheduler = sched),
+            Message::AutoModeSelected(mode) => self.set_and_save(|s| s.auto_mode = mode),
+            Message::AutoToggleArgs(on) => self.set_and_save(|s| s.auto_use_args = on),
+            Message::AutoArgsChanged(val) => {
+                self.set_and_save_later(|s| s.auto_args_input = val)
+            }
+            Message::TriggerChanged(active) => {
+                self.trigger_state = Some(active);
+                self.reconcile_auto()
+            }
+            Message::GovernorTick => {
+                let now = governor_is(&self.auto_governor).unwrap_or(false);
+                // Only act on a reading that matches the one before it.
+                let steady = self.governor_last == Some(now);
+                self.governor_last = Some(now);
+                if steady && self.trigger_state != Some(now) {
+                    self.trigger_state = Some(now);
+                    self.reconcile_auto()
+                } else {
+                    Task::none()
+                }
+            }
+            // `update` only passes on the messages listed above.
             _ => Task::none(),
         }
     }
