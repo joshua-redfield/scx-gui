@@ -1,6 +1,7 @@
 mod auto;
 mod presets;
 mod subscriptions;
+mod tray_host;
 mod ui;
 mod windowing;
 
@@ -10,6 +11,7 @@ use crate::journal::read_loader_journal;
 use crate::kernel::{mismatch, read_kernel_status};
 use crate::settings::{Settings, autostart_enabled, set_autostart};
 use crate::state::{
+    TrayHost, 
     Preset, 
     AppSnapshot, AutoTrigger, BackendCmd, SchedMode, TrayAction, TriggerAvailability, UiMode,
     split_args, status_text, usable_args,
@@ -19,7 +21,6 @@ use auto::AutoSession;
 use iced::theme::Mode;
 use iced::widget::text_editor;
 use iced::{Task, Theme, daemon, window};
-use ksni::TrayMethods;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -102,6 +103,10 @@ pub fn run() -> iced::Result {
 #[derive(Debug, Clone)]
 enum Message {
     TrayReady(bool),
+    /// The tray service reported on the desktop's tray host.
+    TrayHost(TrayHost),
+    /// A wait for the tray is over; numbered so that only the latest one counts.
+    TrayGrace(u64),
     WindowClosed(window::Id),
     ToggleWindow,
     ShowWindow,
@@ -228,7 +233,13 @@ struct ScxApp {
     journal_content: text_editor::Content,
     /// The page the Journal's Back button returns to.
     journal_back: Page,
-    tray_ok: bool,
+    /// Whether the tray service is running, and whether it is without a host.
+    tray_up: bool,
+    tray_host_missing: bool,
+    /// Counts losses of the tray, to tell which wait is current.
+    tray_waits: u64,
+    /// Kept to start the tray again.
+    tray_tx: tokio_mpsc::UnboundedSender<TrayAction>,
     auto_trigger: AutoTrigger,
     auto_profile: String,
     auto_governor: String,
@@ -280,22 +291,7 @@ impl ScxApp {
             (Some(id), task)
         };
 
-        let handle_slot = Arc::clone(&tray_handle);
-        let init_tray = Task::perform(
-            async move {
-                let Ok(handle) = ScxTray::new(tray_tx).spawn().await else {
-                    return false;
-                };
-                match handle_slot.lock() {
-                    Ok(mut guard) => {
-                        *guard = Some(handle);
-                        true
-                    }
-                    Err(_) => false,
-                }
-            },
-            Message::TrayReady,
-        );
+        let init_tray = tray_host::start_tray(tray_tx.clone(), Arc::clone(&tray_handle), Duration::ZERO);
 
         // Load modes/args for the remembered scheduler right away, if there is one.
         let init_snap = fetch_task((!settings.scheduler.is_empty()).then(|| settings.scheduler.clone()));
@@ -329,7 +325,10 @@ impl ScxApp {
             error_content: text_editor::Content::new(),
             journal_content: text_editor::Content::new(),
             journal_back: Page::Main,
-            tray_ok: true,
+            tray_up: true,
+            tray_host_missing: false,
+            tray_waits: 0,
+            tray_tx,
             auto_trigger: settings.auto_trigger,
             auto_profile: settings.auto_profile,
             auto_governor: settings.auto_governor,
@@ -664,24 +663,16 @@ impl ScxApp {
     /// Handles every message and returns any follow-up task.
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::TrayReady(ok) => {
-                self.tray_ok = ok;
-                // The first snapshot may have arrived before the tray existed.
-                self.sync_tray(&self.snapshot, self.applied_fetch);
-                // Started hidden but there is no tray to bring the window back: show it.
-                if !ok && self.main_window.is_none() {
-                    self.show_window()
-                } else {
-                    Task::none()
-                }
-            }
+            Message::TrayReady(ok) => self.tray_ready(ok),
+            Message::TrayHost(host) => self.tray_host_changed(host),
+            Message::TrayGrace(wait) => self.tray_wait_over(wait),
             Message::WindowClosed(id) => {
                 // A tray "Hide" clears `main_window` before the close event
                 // arrives, so only a close the user made (window still tracked)
                 // can quit the app.
                 if self.main_window == Some(id) {
                     self.main_window = None;
-                    if !self.minimize_to_tray || !self.tray_ok {
+                    if !self.minimize_to_tray || !self.tray_ok() {
                         return self.quit();
                     }
                 }

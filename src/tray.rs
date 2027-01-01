@@ -1,6 +1,6 @@
 use crate::state::{
     APP_NAME, BackendCmd, NO_SCHEDULER, NO_SCHEDULER_TEXT, Preset, SchedMode, TrayAction,
-    is_scheduler_running, split_args, status_text,
+    TrayHost, is_scheduler_running, split_args, status_text,
 };
 use ksni::Icon;
 use ksni::menu::*;
@@ -163,6 +163,24 @@ impl ksni::Tray for ScxTray {
             description: status_text(&self.current_scheduler, self.current_mode, &self.current_args),
             ..Default::default()
         }
+    }
+
+    /// A tray host has appeared after being away.
+    fn watcher_online(&self) {
+        self.send(TrayAction::Host(TrayHost::Online));
+    }
+
+    /// There is no tray host, or it refused the icon. Returning true keeps the service running.
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        let host = match reason {
+            ksni::OfflineReason::No
+            | ksni::OfflineReason::Error(ksni::Error::Watcher(zbus::fdo::Error::ServiceUnknown(
+                _,
+            ))) => TrayHost::Gone,
+            _ => TrayHost::Failed,
+        };
+        self.send(TrayAction::Host(host));
+        true
     }
 
     /// Left-clicking the tray icon toggles the window.

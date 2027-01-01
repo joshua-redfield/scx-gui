@@ -109,6 +109,7 @@ fn tray_message(action: TrayAction) -> Message {
         TrayAction::ToggleWindow => Message::ToggleWindow,
         TrayAction::Quit => Message::Quit,
         TrayAction::Cmd(cmd) => Message::TrayCmd(cmd),
+        TrayAction::Host(host) => Message::TrayHost(host),
     }
 }
 

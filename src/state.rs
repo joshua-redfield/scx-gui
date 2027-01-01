@@ -353,8 +353,19 @@ impl BackendCmd {
     }
 }
 
+/// What the tray service reports about the desktop's tray host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayHost {
+    Online,
+    /// No host; the tray registers by itself when one appears.
+    Gone,
+    /// A host is there but would not take the icon, so the tray has to be started again.
+    Failed,
+}
+
 #[derive(Debug, Clone)]
 pub enum TrayAction {
+    Host(TrayHost),
     Cmd(BackendCmd),
     ToggleWindow,
     Quit,
